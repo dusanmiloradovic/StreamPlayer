@@ -72,7 +72,7 @@ fn resample(
     resampled_so_far: usize, // the gain function depends on the time (that is the number of samples already resampled)
     gain_function: &Option<Arc<dyn Fn(usize) -> f32 + Send>>,
 ) -> Result<usize, StreamErr> {
-    let mut cnt = resampled_so_far;
+    let mut cnt = resampled_so_far; // in case of FWD or REWIND, this need to be adjusted (cause the gain functions depend on media time, not absolute sample count)
     if let Some(r) = resampler {
         resampling_buffer.extend_from_slice(samples);
         let samples_per_chunk = CHUNK_SIZE * input_channels as usize;
