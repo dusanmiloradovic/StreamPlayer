@@ -219,7 +219,6 @@ impl Mixer {
         weight_arc: Arc<AtomicU32>,
         auto_seek: bool,
         player_status: PlayerStatus,
-        stream_notifier: SyncSender<StreamNotify>,
     ) {
         let current_pos = play_position.load(Relaxed);
         let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
@@ -228,7 +227,7 @@ impl Mixer {
         let control = streamer.control_handle();
 
         let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
-        streamer.play(player_status, inner_sender, stream_notifier.clone());
+        streamer.play(player_status, inner_sender);
         if auto_seek {
             //TODO need to get the current position of the player first, and then seek
             // Maybe forget about auto-seek, it is getting too complicated
@@ -284,11 +283,10 @@ impl Mixer {
 impl MixerHandle {
     pub fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool) {
         let shared = self.shared.lock().unwrap();
-        if let (Some(cmd_tx), Some(sync_sender), Some(player_status), Some(stream_notifier)) = (
+        if let (Some(cmd_tx), Some(sync_sender), Some(player_status)) = (
             &shared.command_tx,
             &shared.sync_sender,
             &shared.player_status,
-            &shared.stream_notifier,
         ) {
             //TODO this should add to the vector, also we should mind the offset time (the timing when it was called)
             let weight_arc = Arc::new(AtomicU32::new(weight));
@@ -300,7 +298,6 @@ impl MixerHandle {
                 weight_arc,
                 auto_seek,
                 player_status.clone(),
-                stream_notifier.clone(),
             );
             cmd_tx.send(MixerCommand::AddChild(streamer, weight, None)).unwrap_or(());
         }
