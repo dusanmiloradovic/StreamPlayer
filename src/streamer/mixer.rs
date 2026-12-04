@@ -1,8 +1,9 @@
-use crate::stream_player::{PlayerStatus, StreamNotify};
+use crate::stream_player::PlayerStatus;
 use crate::streamer::{
     ControlCommand, ControlHandle, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
-    StreamerInputInfo,
+    StreamerInputInfo, add_callback,
 };
+use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
@@ -12,7 +13,6 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::thread::JoinHandle;
-use symphonia::core::units::Duration;
 
 enum MixerCommand {
     // stop the nth channel
@@ -25,12 +25,13 @@ enum MixerCommand {
     },
     Stop(usize),
     StopAllButLast, //internal command
-    SeekChild(usize,f64),
+    SeekChild(usize, f64),
     RewindChild(usize),
     Pause(usize), // I need this even though it can be paused without a command to store the commands in case of rewind(so they need to be replayed)
     //TODO think about pausing, the issue is if its rewinded, and we pause, the question is what next
     //I maybe just unpause if its rewinded, and thats it.
-    AddChild(Box<dyn Streamer>, u32, Option<Duration>),// if none the receiver shall add it now, and not schedule it (called from add_live)
+    AddChild(Box<dyn Streamer>, u32, bool), // should we add to the list or not, if we schedule, we add to the list beforehand
+    ScheduleAddChild(Box<dyn Streamer>, u32, Duration),
 }
 
 fn apply_mixer_control(
@@ -65,7 +66,6 @@ fn apply_mixer_control(
             // the above comment works well for forward seek, but for backward seek things get complicated
             // this should be implemented in the next version, and for the time being just throw an
             // unsupported operation error
-
 
             // TODO also important, think about what to do with relative indexes when seeking, do I reset them
             // all to 0 or not?
@@ -116,8 +116,8 @@ pub struct Mixer {
     // where the per-channel fade gains already sum to ~unity.
     normalize_gain: bool,
     last_seek_position: Arc<AtomicU64>,
-    streamer_map: Arc<Mutex<BTreeMap<u64, Vec<usize>>>>,// the key is the timing when streamer is activated, keep an index to the streamer in vector. We can have multiple streamers at the same time, thats why we have vector (like at 0 when mixer is initiated)
-    offset_map: Arc<Mutex<BTreeMap<usize,u64>>>, // instead of keeping the commands, I will "unpause" everything on rewind. Stopped streams will remained stopped, and here we will keep just the offset, so the child stream is rewind if required
+    streamer_map: Arc<Mutex<BTreeMap<u64, Vec<usize>>>>, // the key is the timing when streamer is activated, keep an index to the streamer in vector. We can have multiple streamers at the same time, thats why we have vector (like at 0 when mixer is initiated)
+    offset_map: Arc<Mutex<BTreeMap<usize, u64>>>, // instead of keeping the commands, I will "unpause" everything on rewind. Stopped streams will remained stopped, and here we will keep just the offset, so the child stream is rewind if required
 }
 
 struct MixerShared {
@@ -141,15 +141,15 @@ pub struct MixerHandle {
 // for example if {pos:2, rel_pos:3}, this element is added to the mixer after 2s, and its rewinded to 3s
 // the position is relative to the play time of the mixer (not the player)
 // so if there was rewind , the position should be adjusted as well
-struct MixerStreamerElement{
+struct MixerStreamerElement {
     streamer: Box<dyn Streamer>,
     pos: Duration,
     rel_pos: Duration,
-   // weight: u32, // weights can be changed dynamically, so that is kept separate, this whole structure
-   // should be immutable
+    // weight: u32, // weights can be changed dynamically, so that is kept separate, this whole structure
+    // should be immutable
     ix: usize, // still not sure if this is needed. The point is that we want to reuse the arrays
-    // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
-    // and the same slot reused.
+               // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
+               // and the same slot reused.
 }
 
 impl Mixer {
@@ -259,8 +259,6 @@ impl Mixer {
             .unwrap_or(());
     }
 
-
-
     pub fn stop_channel(&self, ch_no: usize) {
         if let Some(tx) = &self.command_tx {
             tx.send(MixerCommand::Stop(ch_no)).unwrap_or(());
@@ -278,6 +276,50 @@ impl Mixer {
     pub fn set_weight(&mut self, index: usize, weight: u32) {
         self.weights[index].store(weight, Relaxed);
     }
+
+    fn play_child(
+        sync_sender: Sender<usize>,
+        indices: &mut Vec<Arc<AtomicUsize>>,
+        shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
+        finished_flags: &mut Vec<Arc<AtomicBool>>,
+        weights: &mut Vec<Arc<AtomicU32>>,
+        children_controls: &mut Vec<ControlHandle>,
+        sref: &MixerStreamerElement,
+        w: &Arc<AtomicU32>,
+        player_status_clone: PlayerStatus,
+    ) {
+        let mut s = sref.streamer.respawn().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
+        let index = Arc::new(AtomicUsize::new(0));
+        let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
+        let finished = s.finished_flag();
+        let control = s.control_handle();
+
+        let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
+        s.play(player_status_clone, inner_sender);
+
+        let ix = Arc::clone(&index);
+        let sb = Arc::clone(&shared_buf);
+        let ff = Arc::clone(&finished);
+        let ss = sync_sender.clone();
+        let j = indices.len();
+        thread::spawn(move || {
+            while let Ok(samples) = inner_receiver.recv()
+                && !ff.load(Acquire)
+            {
+                sb.lock().unwrap().extend(samples.iter().copied());
+                ix.fetch_add(samples.len(), AcqRel);
+                ss.send(j).unwrap_or(());
+            } // should I mark the stream as stopped?
+        });
+
+        indices.push(index);
+        shared_bufs.push(Some(shared_buf));
+        finished_flags.push(finished);
+        weights.push(Arc::clone(w));
+        children_controls.push(control);
+    }
+
+    fn schedule_play_child() {}
 }
 
 impl MixerHandle {
@@ -299,17 +341,21 @@ impl MixerHandle {
                 auto_seek,
                 player_status.clone(),
             );
-            cmd_tx.send(MixerCommand::AddChild(streamer, weight, None)).unwrap_or(());
+            cmd_tx
+                .send(MixerCommand::AddChild(streamer, weight, None))
+                .unwrap_or(());
         }
     }
 
-    fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration){
+    pub fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration) {
         //TODO this will add to the streamer_elements_mut, but will not call add, instead that will be scheduled
         //the question is should that be scheduled in "mixer media time" or "player absolute time"
         //for the time being let it be mixer time(media time)
         let shared = self.shared.lock().unwrap();
         if let Some(cmd_tx) = &shared.command_tx {
-            cmd_tx.send(MixerCommand::AddChild(streamer, weight, Some(when))).unwrap_or(());
+            cmd_tx
+                .send(MixerCommand::ScheduleAddChild(streamer, weight, when))
+                .unwrap_or(());
         }
     }
 
@@ -348,7 +394,9 @@ impl Streamer for Mixer {
         self.command_tx = Some(cmd_tx);
         self.sync_sender = Some(sync_sender.clone());
 
-        let streamer_elements: Vec<_> = self.streamers.drain(..)
+        let streamer_elements: Vec<_> = self
+            .streamers
+            .drain(..)
             .enumerate()
             .map(|(ix, streamer)| MixerStreamerElement {
                 streamer,
@@ -375,43 +423,33 @@ impl Streamer for Mixer {
         let mut finished_flags: Vec<Arc<AtomicBool>> = Vec::new();
         let mut weights: Vec<Arc<AtomicU32>> = Vec::new();
         let mut children_control: Vec<ControlHandle> = Vec::new();
-        let respawned_streamers: Arc<Mutex<Vec<Box<dyn Streamer>>>> = Arc::new(Mutex::new(vec![]));
-        let player_elapsed_samples = player_status.elapsed_samples.clone();
+
+        let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
+        let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        //probably this doesn't need to be atomic, and also, it should be negative or positive
+        // so these are going to be mutexes
+        // we need to schedule in absolute time.  Media offset sample will be modified of fwd/rewind
+        // TODO probably this needs to reset on pause/resume, but think one more time
+
         // we need to measure positions against player elapsed samples, the callbacks will be in absoulute play time
 
         for (sref, w) in streamer_elements.iter().zip(self.weights.iter()) {
-            let mut s= sref.streamer.respawn().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
-            let index = Arc::new(AtomicUsize::new(0));
-            let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
-            let finished = s.finished_flag();
-            let control = s.control_handle();
+            let player_status_clone = player_status.clone();
 
-            let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
-            s.play(player_status.clone(), inner_sender);
-
-            let ix = Arc::clone(&index);
-            let sb = Arc::clone(&shared_buf);
-            let ff = Arc::clone(&finished);
-            let ss = sync_sender.clone();
-            let j = indices.len();
-            thread::spawn(move || {
-                while let Ok(samples) = inner_receiver.recv()
-                    && !ff.load(Acquire)
-                {
-                    sb.lock().unwrap().extend(samples.iter().copied());
-                    ix.fetch_add(samples.len(), AcqRel);
-                    ss.send(j).unwrap_or(());
-                } // should I mark the stream as stopped?
-            });
-
-            indices.push(index);
-            shared_bufs.push(Some(shared_buf));
-            finished_flags.push(finished);
-            weights.push(Arc::clone(w));
-            children_control.push(control);
+            Self::play_child(
+                sync_sender.clone(),
+                &mut indices,
+                &mut shared_bufs,
+                &mut finished_flags,
+                &mut weights,
+                &mut children_control,
+                sref,
+                w,
+                player_status_clone,
+            );
         }
 
-        let  streamer_elements_mut = Arc::new(Mutex::new(streamer_elements));
+        let streamer_elements_mut = Arc::new(Mutex::new(streamer_elements));
 
         let finished = self.control.finished_flag();
         let stopped = Arc::clone(&self.stopped);
@@ -522,8 +560,14 @@ impl Streamer for Mixer {
                                 weights.push(weight);
                                 children_control.push(control);
                             }
-                            MixerCommand::AddChild(streamer, weight, when) =>{
+                            MixerCommand::AddChild(streamer, weight) =>{
                                // TODO add to vector and do the scheduling
+                            }
+                            MixerCommand::ScheduleAddChild(streamer,weight,when)=>{
+                                let cb: Box<dyn Fn()+Send> = Box::new(move||{});
+                                let schedule_when :Duration =when; // TODO this is media time, have to convert to absolute
+                                add_callback(schedule_when,cb, false);
+
                             }
                             MixerCommand::StopAllButLast =>{
                                 let len = finished_flags.len();
