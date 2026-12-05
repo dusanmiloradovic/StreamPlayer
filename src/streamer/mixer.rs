@@ -8,7 +8,7 @@ use crossbeam_channel::{Sender, bounded, select};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -342,7 +342,11 @@ impl MixerHandle {
                 player_status.clone(),
             );
             cmd_tx
-                .send(MixerCommand::AddChild(streamer, weight, None))
+                .send(MixerCommand::AddChild(
+                    streamer.respawn().unwrap(),
+                    weight,
+                    true,
+                ))
                 .unwrap_or(());
         }
     }
@@ -394,7 +398,7 @@ impl Streamer for Mixer {
         self.command_tx = Some(cmd_tx);
         self.sync_sender = Some(sync_sender.clone());
 
-        let streamer_elements: Vec<_> = self
+        let mut streamer_elements: Vec<_> = self
             .streamers
             .drain(..)
             .enumerate()
@@ -560,13 +564,42 @@ impl Streamer for Mixer {
                                 weights.push(weight);
                                 children_control.push(control);
                             }
-                            MixerCommand::AddChild(streamer, weight) =>{
-                               // TODO add to vector and do the scheduling
+                            MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
+                                let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Ordering::Relaxed),false);
+                                 let streamer_el= MixerStreamerElement{
+                                        streamer,
+                                        pos: when ,
+                                        rel_pos: Duration::new(0,0),
+                                        ix: streamer_elements.len(),
+                                    };
+                                 Self::play_child(
+                                    sync_sender.clone(),
+                                    &mut indices,
+                                    &mut shared_bufs,
+                                    &mut finished_flags,
+                                    &mut weights,
+                                    &mut children_control,
+                                    &streamer_el,
+                                    &Arc::new(AtomicU32::new(weight)),
+                                    player_status.clone(),
+                                );
+                                if add_to_vector{
+                                    //let when = Duration::new(0,0); // TODO duration is relative to the start time(we insert here media time)
+
+                                    streamer_elements.push(streamer_el);
+                                }
+
                             }
                             MixerCommand::ScheduleAddChild(streamer,weight,when)=>{
-                                let cb: Box<dyn Fn()+Send> = Box::new(move||{});
+                                let cmd_tx_clone = cmd_tx.clone();
+                                let cb: Box<dyn Fn()+Send> = Box::new(move||{
+                                    let _= cmd_tx_clone.send(MixerCommand::AddChild(streamer,weight,false));
+                                });
                                 let schedule_when :Duration =when; // TODO this is media time, have to convert to absolute
-                                add_callback(schedule_when,cb, false);
+                                let _ = add_callback(schedule_when,cb, false);
+                                let streamer_el= MixerStreamerElement{
+                                streamer,pos: when ,rel_pos: Duration::new(0,0),ix: streamer_elements.len(),};
+                                streamer_elements.push(streamer_el);
 
                             }
                             MixerCommand::StopAllButLast =>{

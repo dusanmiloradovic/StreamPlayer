@@ -58,7 +58,7 @@ pub enum BitRateInfo {
 // This is the only exception, we need to adjust the  callback timings after the seek on streamer
 #[doc(hidden)]
 pub enum StreamNotify {
-    Seek(f64),// we need also fractional parts of seconds
+    Seek(f64), // we need also fractional parts of seconds
     Rewind,
 }
 
@@ -217,7 +217,6 @@ impl StreamPlayerImpl {
 
         let counter = Arc::clone(&self.elapsed_samples);
 
-
         let data_callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
             for sample in out.iter_mut() {
                 *sample = consumer.try_pop().unwrap_or(0.0);
@@ -304,6 +303,20 @@ impl PlayerStatus {
             * 1000.0
     }
 
+    pub fn get_relative_play_time(&self, start_elapsed_sampes: u64, future: bool) -> Duration {
+        // this is used to calculate the media time, as start_elapsed_samples are stored in streams
+        let elapsed_samples = self.elapsed_samples.load(Relaxed);
+        let mut es = elapsed_samples - start_elapsed_sampes;
+        if future {
+            es = elapsed_samples + start_elapsed_sampes;
+        }
+        let play_time_ms = es as f32
+            / (self.device_output_info.sample_rate as f32
+                * self.device_output_info.channels as f32)
+            * 1000.0;
+        Duration::from_millis(play_time_ms as u64)
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.device_output_info.sample_rate
     }
@@ -315,4 +328,3 @@ impl PlayerStatus {
         self.elapsed_samples.load(Relaxed)
     }
 }
-
