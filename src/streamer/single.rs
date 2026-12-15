@@ -9,8 +9,8 @@ use std::fs::File;
 use std::io::ErrorKind::UnexpectedEof;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering::Acquire;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::thread::JoinHandle;
@@ -255,7 +255,7 @@ impl Streamer for SingleStreamer {
             let mut seek_pending = false;
 
             loop {
-                if finished.load(Acquire){
+                if finished.load(Acquire) {
                     return Ok(());
                 }
                 while paused.load(Acquire) {
@@ -359,7 +359,7 @@ impl Streamer for SingleStreamer {
 
                 let packet = match format.next_packet() {
                     Ok(packet) => {
-                        if seek_pending  {
+                        if seek_pending {
                             let ts = packet.ts;
                             seek_pending = false;
                             resampled_len = 0;

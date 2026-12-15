@@ -6,7 +6,7 @@ use crate::streamer::{
 use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -34,7 +34,7 @@ enum MixerCommand {
     ScheduleAddChild(Box<dyn Streamer>, u32, Duration),
 }
 
-fn apply_mixer_control(
+fn apply_to_children(
     cmd: ControlCommand,
     children: &[ControlHandle],
     stopped: &Arc<AtomicBool>,
@@ -390,6 +390,7 @@ impl Streamer for Mixer {
     ) -> JoinHandle<Result<(), StreamErr>> {
         let (sync_sender, sync_receiver) = bounded::<usize>(8);
         let (cmd_tx, cmd_rx) = bounded::<MixerCommand>(4);
+        let cmd_tx_clone = cmd_tx.clone();
         self.command_tx = Some(cmd_tx);
         self.sync_sender = Some(sync_sender.clone());
 
@@ -399,8 +400,8 @@ impl Streamer for Mixer {
             .enumerate()
             .map(|(ix, streamer)| MixerStreamerElement {
                 streamer,
-                pos: 0,
-                rel_pos: 0,
+                pos: Duration::from_millis(0),
+                rel_pos: Duration::from_millis(0),
                 ix,
             })
             .collect();
@@ -469,7 +470,7 @@ impl Streamer for Mixer {
                 // no unbounded buffering. Transport control stays responsive.
                 while paused.load(Acquire) {
                     if let Ok(cmd) = control_rx.try_recv() {
-                        if apply_mixer_control(cmd, &children_control, &stopped) {
+                        if apply_to_children(cmd, &children_control, &stopped) {
                             break 'mix;
                         }
                     }
@@ -561,11 +562,12 @@ impl Streamer for Mixer {
                             }
                             MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
                                 let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Ordering::Relaxed),false);
+                                let mut st_el  = streamer_elements_mut.lock().unwrap();
                                  let streamer_el= MixerStreamerElement{
                                         streamer,
                                         pos: when ,
                                         rel_pos: Duration::new(0,0),
-                                        ix: streamer_elements.len(),
+                                        ix: st_el.len(),
                                     };
                                  Self::play_child(
                                     sync_sender.clone(),
@@ -580,21 +582,28 @@ impl Streamer for Mixer {
                                 );
                                 if add_to_vector{
                                     //let when = Duration::new(0,0); // TODO duration is relative to the start time(we insert here media time)
-
-                                    streamer_elements.push(streamer_el);
+                                    st_el.push(streamer_el);
                                 }
 
                             }
                             MixerCommand::ScheduleAddChild(streamer,weight,when)=>{
-                                let cmd_tx_clone = cmd_tx.clone();
+                                let mut st_el  = streamer_elements_mut.lock().unwrap();
+                                let _c = cmd_tx_clone.clone();
+                                let _s = streamer.respawn().unwrap();
                                 let cb: Box<dyn Fn()+Send> = Box::new(move||{
-                                    let _= cmd_tx_clone.send(MixerCommand::AddChild(streamer,weight,false));
+                                    if let Ok(str_respawned)=streamer.respawn(){
+                                    let _= _c.send(MixerCommand::AddChild(str_respawned,weight,false));
+                                    }
                                 });
                                 let schedule_when :Duration =when; // TODO this is media time, have to convert to absolute
                                 let _ = add_callback(schedule_when,cb, false);
                                 let streamer_el= MixerStreamerElement{
-                                streamer,pos: when ,rel_pos: Duration::new(0,0),ix: streamer_elements.len(),};
-                                streamer_elements.push(streamer_el);
+                                    streamer:_s,
+                                    pos: when ,
+                                    rel_pos: Duration::new(0,0),
+                                    ix: st_el.len(),
+                                };
+                                st_el.push(streamer_el);
 
                             }
                             MixerCommand::StopAllButLast =>{
@@ -611,7 +620,7 @@ impl Streamer for Mixer {
                     }
                     recv(control_rx) -> command => {
                         if let Ok(cmd) = command {
-                            if apply_mixer_control(cmd, &children_control, &stopped) {
+                            if apply_to_children(cmd, &children_control, &stopped) {
                                 break;
                             }
                         }

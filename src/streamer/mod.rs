@@ -256,7 +256,6 @@ pub fn remove_all_callbacks() {
     mg3.clear();
     let mut mg4 = CALLBACK_SHARED.pending_re_entrant_map.lock().unwrap();
     mg4.clear();
-
 }
 
 pub enum ControlCommand {
