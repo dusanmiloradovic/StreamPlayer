@@ -303,18 +303,31 @@ impl PlayerStatus {
             * 1000.0
     }
 
-    pub fn get_relative_play_time(&self, start_elapsed_sampes: u64, future: bool) -> Duration {
+    pub fn get_relative_play_time(&self, start_elapsed_samples: u64, future: bool) -> Duration {
         // this is used to calculate the media time, as start_elapsed_samples are stored in streams
         let elapsed_samples = self.elapsed_samples.load(Relaxed);
-        let mut es = elapsed_samples - start_elapsed_sampes;
+        let mut es = elapsed_samples - start_elapsed_samples;
         if future {
-            es = elapsed_samples + start_elapsed_sampes;
+            es = elapsed_samples + start_elapsed_samples;
         }
         let play_time_ms = es as f32
             / (self.device_output_info.sample_rate as f32
                 * self.device_output_info.channels as f32)
             * 1000.0;
         Duration::from_millis(play_time_ms as u64)
+    }
+
+    pub fn duration_to_samples(&self, d: &Duration) -> u64 {
+        let msecs = d.as_millis() as u64;
+        msecs * self.device_output_info.sample_rate as u64 * self.device_output_info.channels as u64
+            / 1000
+    }
+
+    pub fn adjust_duration_to_player_time(&self, start_elapsed_samples: u64, duration: &Duration) -> Duration {
+        // duration is the media time, and its measured against start_elapsed_samples(that comes from streamer)
+        // we need to offset that with the actual elapsed samples, so we get the player time
+        let offset_duration = self.get_relative_play_time(start_elapsed_samples, false);
+        *duration + offset_duration
     }
 
     pub fn sample_rate(&self) -> u32 {

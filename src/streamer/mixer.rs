@@ -581,7 +581,6 @@ impl Streamer for Mixer {
                                     player_status.clone(),
                                 );
                                 if add_to_vector{
-                                    //let when = Duration::new(0,0); // TODO duration is relative to the start time(we insert here media time)
                                     st_el.push(streamer_el);
                                 }
 
@@ -595,7 +594,7 @@ impl Streamer for Mixer {
                                     let _= _c.send(MixerCommand::AddChild(str_respawned,weight,false));
                                     }
                                 });
-                                let schedule_when :Duration =when; // TODO this is media time, have to convert to absolute
+                                let schedule_when :Duration =player_status.adjust_duration_to_player_time(relative_player_zero_time_samples.load(Ordering::Relaxed),&when); // this converts media time to player time
                                 let _ = add_callback(schedule_when,cb, false);
                                 let streamer_el= MixerStreamerElement{
                                     streamer:_s,
