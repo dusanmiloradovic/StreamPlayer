@@ -116,8 +116,6 @@ pub struct Mixer {
     // where the per-channel fade gains already sum to ~unity.
     normalize_gain: bool,
     last_seek_position: Arc<AtomicU64>,
-    streamer_map: Arc<Mutex<BTreeMap<u64, Vec<usize>>>>, // the key is the timing when streamer is activated, keep an index to the streamer in vector. We can have multiple streamers at the same time, thats why we have vector (like at 0 when mixer is initiated)
-    offset_map: Arc<Mutex<BTreeMap<usize, u64>>>, // instead of keeping the commands, I will "unpause" everything on rewind. Stopped streams will remained stopped, and here we will keep just the offset, so the child stream is rewind if required
 }
 
 struct MixerShared {
@@ -332,6 +330,7 @@ impl MixerHandle {
         ) {
             //TODO this should add to the vector, also we should mind the offset time (the timing when it was called)
             let weight_arc = Arc::new(AtomicU32::new(weight));
+            let respawned_streamer = streamer.respawn().unwrap();
             Mixer::add_live(
                 cmd_tx,
                 sync_sender,
@@ -342,11 +341,7 @@ impl MixerHandle {
                 player_status.clone(),
             );
             cmd_tx
-                .send(MixerCommand::AddChild(
-                    streamer.respawn().unwrap(),
-                    weight,
-                    true,
-                ))
+                .send(MixerCommand::AddChild(respawned_streamer, weight, true))
                 .unwrap_or(());
         }
     }
@@ -612,7 +607,7 @@ impl Streamer for Mixer {
                             }
                             MixerCommand::SeekChild(child_no, time) =>{}
                             MixerCommand::RewindChild(child_no) => {}
-                        }
+                        MixerCommand::Pause(_) => {}}
                     }
                     recv(control_rx) -> command => {
                         if let Ok(cmd) = command {
