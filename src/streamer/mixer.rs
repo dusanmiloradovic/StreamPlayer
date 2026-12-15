@@ -613,8 +613,8 @@ impl Streamer for Mixer {
                                     }
                                 }
                             }
-                            MixerCommand::SeekChild(child_no, time) =>{}
-                            MixerCommand::RewindChild(child_no) => {}
+                            MixerCommand::SeekChild(child_no, time) =>{} //this should add offset to child in addition to seek
+                            MixerCommand::RewindChild(child_no) => {} //also this should have its offset changed (so when the rewind of the whole mixer comes, this rewind is honored)
                         MixerCommand::Pause(_) => {}}
                     }
                     recv(control_rx) -> command => {
