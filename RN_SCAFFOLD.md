@@ -33,6 +33,12 @@ Make the crate exportable **before** any RN tooling exists:
   - explicit `stop()` / `close()` on every object holding a cpal `Stream` (§6)
   - `uniffi::setup_scaffolding!()` in `lib.rs`
 - [ ] Decide sync-vs-async construction for `SingleStreamer::new` (§5)
+- [ ] Mobile playback fixes (§7.0):
+  - sample-rate selection, which always picks 5512 Hz on Android — **required
+    before the Phase 4 smoke test**
+  - device-level `pause()` / `resume()` on the player
+  - make the output stream rebuildable after the device is lost
+  - report stream errors through the notifier thread instead of `eprintln!`
 
 ## Phase 1 — Scaffold the RN package (sibling directory)
 
@@ -79,9 +85,13 @@ ios:
 - [ ] `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android aarch64-apple-ios aarch64-apple-ios-sim`
 - [ ] `cargo install cargo-ndk`
 - [ ] Android **NDK r27+ pinned** (16 KB page-size Play Store requirement, §9)
+- [ ] Android `minSdkVersion` **26+** (cpal uses AAudio directly, §7.1)
 - [ ] Xcode (for the xcframework build)
 
 ## Phase 4 — Build and smoke-test
+
+On Android, do the `NativeInit` step from Phase 5 first: without it,
+constructing a player panics with `android context was not initialized` (§7.1).
 
 ```sh
 yarn ubrn:ios        # staticlib → xcframework → generated TS/C++ → pod install
@@ -99,11 +109,21 @@ Not scaffoldable — build alongside the generated module:
 
 - [ ] **Notifier thread**: channel between cpal audio callbacks and JS
       delivery; never a synchronous hop from the audio thread
-- [ ] **Android**: plumb `JavaVM` / `Context` into cpal (`JNI_OnLoad` or an
-      `init_android()` call from Kotlin); foreground `Service` / Media3 for
-      background playback
-- [ ] **iOS**: Swift-side `AVAudioSession` category `.playback` before starting
-      any stream; `UIBackgroundModes: audio` + `MPNowPlayingInfoCenter`
+- [ ] **Android init** (§7.1): pass the `JavaVM` and *application* `Context` to
+      `ndk-context` through an explicit `NativeInit.init(context)` call from
+      Kotlin, run from an `androidx.startup` `Initializer`. `JNI_OnLoad` alone
+      is not enough: it provides no `Context`
+- [ ] **Android playback** (§7.1, §7.3): Media3 `MediaSessionService` with a
+      `SimpleBasePlayer` that forwards to Rust; audio focus;
+      `ACTION_AUDIO_BECOMING_NOISY`; start the service while the app is visible
+- [ ] **iOS session** (§7.2): Swift-side `AVAudioSession` category `.playback`,
+      activated before **constructing** a player, not just before `start()`;
+      handle interruptions, route changes and media-services resets
+- [ ] **iOS background** (§7.3): `UIBackgroundModes: audio`,
+      `MPNowPlayingInfoCenter` for metadata, `MPRemoteCommandCenter` for the
+      buttons
+- [ ] **Underruns** (§7.4): count them, measure on release builds, and only then
+      raise decoder / feeder thread priority
 - [ ] Register both modules in one package (C++ engine module via
       `OnLoad.cpp` / `cxxModuleProvider()`; session module via Kotlin/Swift)
 
@@ -198,5 +218,7 @@ uniffiInitAsync().then(() => registerRootComponent(App));
     ../audio-learn-rn` again → **rebuild the dev client** (`expo run:ios`).
     The static lib is baked into node_modules; Metro reload is not enough.
   - **TS-only change** → Metro reload is enough.
-  - **iOS silence (§7)**: until the Swift session module exists, cpal won't
-    set `AVAudioSession` — smoke-test playback on Android first.
+  - **iOS silence (§7.2)**: until the Swift session module exists, the app uses
+    the default `.soloAmbient` category, so audio is muted by the Ring/Silent
+    switch and by locking the screen. Turn silent mode off and keep the screen
+    unlocked when smoke-testing.
