@@ -306,15 +306,78 @@ ring-buffer feeder (`src/stream_player.rs:157`).
 - [ ] **Measure first.** The callback hides underruns by writing `0.0`
       (`src/stream_player.rs:222`). Count them in an `AtomicU64` and expose it,
       ignoring the intentional silence during pause and after the end of track.
-- [ ] If underruns appear, raise the feeder and decoder threads from inside each
-      thread: `setpriority` to about -16 (`ANDROID_PRIORITY_AUDIO`) on Android,
-      `pthread_set_qos_class_self_np` with `QOS_CLASS_USER_INITIATED` on iOS.
-      Do not make decoding real-time.
+- [ ] If the ring buffer runs empty, raise the feeder, decoder, mixer and
+      playlist threads (how-to below). They form a chain, so raising only the
+      feeder does not help if the decoder is the slow part. Leave the callback
+      timing and command threads (`src/stream_player.rs:173,199,258`) alone, and
+      do not make decoding real-time.
+- [ ] If the buffer stays full but audio still glitches, the callback thread is
+      being delayed; see "cpal's callback thread" below.
 - [ ] Keep the callback free of locks, allocation, logging and JNI/JS calls. It
       currently only pops from the ring and updates an atomic.
 - [ ] Test **release** builds on a low-end Android device with the screen off,
       in battery saver, and while a JS-heavy screen is rendering. Debug Rust
       decoding and resampling is far slower and gives misleading results.
+
+#### Raising a thread's priority from Rust
+
+`std::thread` has no priority API, so call the OS through `libc`. A thread
+raises itself: call the helper as the first line **inside** each
+`thread::spawn` closure.
+
+```toml
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+libc = "0.2"
+```
+
+```rust
+// Sketch, not compiled for mobile. E.g. in src/streamer/utils.rs.
+/// Raises the calling thread's priority. Does nothing on desktop.
+pub(crate) fn raise_audio_thread_priority() {
+    #[cfg(target_os = "android")]
+    {
+        // who = 0 means the calling thread; -16 = ANDROID_PRIORITY_AUDIO
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -16) };
+        if rc != 0 {
+            eprintln!("setpriority failed: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let rc = unsafe {
+            libc::pthread_set_qos_class_self_np(
+                libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+                0,
+            )
+        };
+        if rc != 0 {
+            eprintln!("setting QoS failed: {rc}");
+        }
+    }
+}
+```
+
+- Android uses "nice" values: -20 to 19, default 0, lower = higher priority.
+  iOS uses named quality-of-service classes.
+- If the call is refused the thread keeps its normal priority: log and carry on
+  (through the mobile logger from 7.0, not `eprintln!`).
+- On Android a new thread inherits the nice value of the thread that spawned it,
+  so anything spawned from a raised thread is raised too.
+
+#### cpal's callback thread
+
+Probably not needed: it only copies samples out of the ring buffer.
+
+- **iOS:** CoreAudio already runs it at real-time priority; nothing to do.
+- **Android:** cpal has no setting for it, but the data callback runs on that
+  thread, so it can call `setpriority` (e.g. -19, `URGENT_AUDIO`) once, on its
+  first run. Expect a small gain; normal apps generally cannot get real-time
+  scheduling (`SCHED_FIFO`) for themselves.
+- **Android, low-latency stream:** may get a higher-priority callback thread,
+  but needs a cpal patch
+  (`.performance_mode(AudioPerformanceMode::LowLatency)` on its stream builder)
+  and costs smaller buffers and more battery. Poor trade for music playback.
 
 ### 7.5 Suggested order
 
