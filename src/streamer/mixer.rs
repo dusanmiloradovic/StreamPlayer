@@ -16,13 +16,6 @@ use std::thread::JoinHandle;
 
 enum MixerCommand {
     // stop the nth channel
-    Add {
-        shared_buf: Arc<Mutex<VecDeque<f32>>>,
-        index: Arc<AtomicUsize>,
-        finished: Arc<AtomicBool>,
-        weight: Arc<AtomicU32>,
-        control: ControlHandle,
-    },
     Stop(usize),
     StopAllButLast, //internal command
     SeekChild(usize, f64),
@@ -209,54 +202,6 @@ impl Mixer {
         self.weights.push(Arc::new(AtomicU32::new(weight)));
     }
 
-    fn add_live(
-        cmd_tx: &Sender<MixerCommand>,
-        sync_sender: &Sender<usize>,
-        play_position: &Arc<AtomicUsize>,
-        mut streamer: Box<dyn Streamer>,
-        weight_arc: Arc<AtomicU32>,
-        auto_seek: bool,
-        player_status: PlayerStatus,
-    ) {
-        let current_pos = play_position.load(Relaxed);
-        let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
-        let index: Arc<std::sync::atomic::AtomicUsize> = Arc::new(AtomicUsize::new(current_pos));
-        let finished = streamer.finished_flag();
-        let control = streamer.control_handle();
-
-        let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
-        streamer.play(player_status, inner_sender);
-        if auto_seek {
-            //TODO need to get the current position of the player first, and then seek
-            // Maybe forget about auto-seek, it is getting too complicated
-            // when reason about dynamic streams adding
-        }
-
-        let sb = Arc::clone(&shared_buf);
-        let ix = Arc::clone(&index);
-        let ff = Arc::clone(&finished);
-        let ss = sync_sender.clone();
-        thread::spawn(move || {
-            while let Ok(samples) = inner_receiver.recv()
-                && !ff.load(Acquire)
-            {
-                sb.lock().unwrap().extend(samples.iter().copied());
-                ix.fetch_add(samples.len(), AcqRel);
-                ss.send(0).unwrap_or(());
-            }
-        });
-
-        cmd_tx
-            .send(MixerCommand::Add {
-                shared_buf,
-                index,
-                finished,
-                weight: weight_arc,
-                control,
-            })
-            .unwrap_or(());
-    }
-
     pub fn stop_channel(&self, ch_no: usize) {
         if let Some(tx) = &self.command_tx {
             tx.send(MixerCommand::Stop(ch_no)).unwrap_or(());
@@ -316,30 +261,13 @@ impl Mixer {
         weights.push(Arc::clone(w));
         children_controls.push(control);
     }
-
-    fn schedule_play_child() {}
 }
 
 impl MixerHandle {
     pub fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool) {
         let shared = self.shared.lock().unwrap();
-        if let (Some(cmd_tx), Some(sync_sender), Some(player_status)) = (
-            &shared.command_tx,
-            &shared.sync_sender,
-            &shared.player_status,
-        ) {
-            //TODO this should add to the vector, also we should mind the offset time (the timing when it was called)
-            let weight_arc = Arc::new(AtomicU32::new(weight));
+        if let Some(cmd_tx) = &shared.command_tx {
             let respawned_streamer = streamer.respawn().unwrap();
-            Mixer::add_live(
-                cmd_tx,
-                sync_sender,
-                &self.play_position,
-                streamer,
-                weight_arc,
-                auto_seek,
-                player_status.clone(),
-            );
             cmd_tx
                 .send(MixerCommand::AddChild(respawned_streamer, weight, true))
                 .unwrap_or(());
@@ -546,19 +474,6 @@ impl Streamer for Mixer {
                                     //TODO maybe remove this to keep it simple
                                     // only keep it if the memory use is not rising significantly
                                 }
-                            }
-                            MixerCommand::Add { shared_buf, index, finished, weight, control } => {
-                                // here i need to
-                                // 1. get the media play time
-                                // 2. add to the streamer_elements_mut
-                                // 3. get the option to add with the offset, (we call fwd on child)
-
-                                //maybe not here, but in add_live
-                                shared_bufs.push(Some(shared_buf));
-                                indices.push(index);
-                                finished_flags.push(finished);
-                                weights.push(weight);
-                                children_control.push(control);
                             }
                             MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
                                 let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Ordering::Relaxed),false);
