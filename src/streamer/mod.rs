@@ -281,6 +281,24 @@ pub struct DeviceOutputInfo {
     pub sample_rate: u32,
 }
 
+/// Transport-control surface shared by all streamer handles.
+pub trait ControlHandleTrait {
+    /// The shared pause flag, honored by the owning streamer's play loop.
+    fn paused_flag(&self) -> Arc<AtomicBool>;
+    fn finished_flag(&self) -> Arc<AtomicBool>;
+    fn pause(&self);
+    fn resume(&self);
+    fn is_paused(&self) -> bool;
+    fn stop(&self) -> Result<(), StreamErr>;
+    fn seek(&self, time: f64) -> Result<(), StreamErr>;
+    fn rewind(&self) -> Result<(), StreamErr>;
+    fn add_gain_function(
+        &self,
+        function: Arc<dyn Fn(usize) -> f32 + Send + Sync>,
+    ) -> Result<(), StreamErr>;
+    fn remove_gain_function(&self) -> Result<(), StreamErr>;
+}
+
 #[derive(Clone)]
 pub struct ControlHandle {
     paused: Arc<AtomicBool>,
@@ -303,39 +321,6 @@ impl ControlHandle {
         )
     }
 
-    /// The shared pause flag, honored by the owning streamer's play loop.
-    pub fn paused_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.paused)
-    }
-
-    pub fn finished_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.finished)
-    }
-
-    pub fn pause(&self) {
-        self.paused.store(true, Release);
-    }
-
-    pub fn resume(&self) {
-        self.paused.store(false, Release);
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Acquire)
-    }
-
-    pub fn stop(&self) -> Result<(), StreamErr> {
-        self.send(ControlCommand::Stop)
-    }
-
-    pub fn seek(&self, time: f64) -> Result<(), StreamErr> {
-        self.send(ControlCommand::Seek(time))
-    }
-
-    pub fn rewind(&self) -> Result<(), StreamErr> {
-        self.send(ControlCommand::Rewind)
-    }
-
     fn send(&self, command: ControlCommand) -> Result<(), StreamErr> {
         if self.command_tx.is_full() {
             return Err(StreamErr::CommandChannelFull);
@@ -347,8 +332,43 @@ impl ControlHandle {
             .send(command)
             .map_err(|_| StreamErr::SendError)
     }
+}
 
-    pub fn add_gain_function(
+impl ControlHandleTrait for ControlHandle {
+    /// The shared pause flag, honored by the owning streamer's play loop.
+    fn paused_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused)
+    }
+
+    fn finished_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.finished)
+    }
+
+    fn pause(&self) {
+        self.paused.store(true, Release);
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Release);
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Acquire)
+    }
+
+    fn stop(&self) -> Result<(), StreamErr> {
+        self.send(ControlCommand::Stop)
+    }
+
+    fn seek(&self, time: f64) -> Result<(), StreamErr> {
+        self.send(ControlCommand::Seek(time))
+    }
+
+    fn rewind(&self) -> Result<(), StreamErr> {
+        self.send(ControlCommand::Rewind)
+    }
+
+    fn add_gain_function(
         &self,
         function: Arc<dyn Fn(usize) -> f32 + Send + Sync>,
     ) -> Result<(), StreamErr> {
@@ -356,7 +376,7 @@ impl ControlHandle {
         self.send(ControlCommand::AddGainFunction(function))
     }
 
-    pub fn remove_gain_function(&self) -> Result<(), StreamErr> {
+    fn remove_gain_function(&self) -> Result<(), StreamErr> {
         self.send(ControlCommand::RemoveGainFunction)
     }
 }

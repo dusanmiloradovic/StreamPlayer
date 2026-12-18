@@ -1,6 +1,6 @@
 use crate::stream_player::PlayerStatus;
 use crate::streamer::{
-    ControlCommand, ControlHandle, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
+    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
     StreamerInputInfo, add_callback,
 };
 use core::time::Duration;
@@ -97,12 +97,9 @@ pub struct Mixer {
     command_tx: Option<Sender<MixerCommand>>,
     // Retained after play() so add() can give new forwarder threads the ping channel.
     sync_sender: Option<Sender<usize>>,
-    // Tracks samples mixed so far; new channels start their index here to avoid
-    // stalling channels that are already ahead.
-    play_position: Arc<AtomicUsize>,
-    // Shared state so MixerHandle can access channels after Mixer is moved.
-    shared: Arc<Mutex<MixerShared>>,
-    control: ControlHandle,
+    // Owns the state shared with handles (channel state, play position, transport
+    // control); handle() hands out clones so callers keep access after Mixer is moved.
+    handle: MixerHandle,
     control_rx: Option<crossbeam_channel::Receiver<ControlCommand>>,
     // When true, output is averaged by 1/total_weight (safe for simultaneous
     // mixing). When false, channels are summed as-is — used for crossfades,
@@ -122,8 +119,20 @@ struct MixerShared {
 /// running.
 #[derive(Clone)]
 pub struct MixerHandle {
+    // Shared state so MixerHandle can access channels after Mixer is moved.
     shared: Arc<Mutex<MixerShared>>,
+    // Tracks samples mixed so far; new channels start their index here to avoid
+    // stalling channels that are already ahead.
     play_position: Arc<AtomicUsize>,
+    // Transport control of the whole mixer; MixerHandleTrait delegates to it.
+    control: ControlHandle,
+}
+
+/// Channel management on top of the mixer's transport controls.
+pub trait MixerHandleTrait: ControlHandleTrait {
+    fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool);
+    fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration);
+    fn stop_channel(&self, ch_no: usize);
 }
 
 //this should keep all the required streamer elements
@@ -161,14 +170,16 @@ impl Mixer {
             stopped: Arc::new(AtomicBool::new(false)),
             command_tx: None,
             sync_sender: None,
-            control,
             control_rx: Some(control_rx),
-            play_position: Arc::new(AtomicUsize::new(0)),
-            shared: Arc::new(Mutex::new(MixerShared {
-                command_tx: None,
-                sync_sender: None,
-                player_status,
-            })),
+            handle: MixerHandle {
+                shared: Arc::new(Mutex::new(MixerShared {
+                    command_tx: None,
+                    sync_sender: None,
+                    player_status,
+                })),
+                play_position: Arc::new(AtomicUsize::new(0)),
+                control,
+            },
             normalize_gain: true,
             last_seek_position: Arc::new(AtomicU64::new(NO_SEEK)),
         }
@@ -184,10 +195,7 @@ impl Mixer {
     /// Returns a `MixerHandle` that can be used to add/remove channels after
     /// the `Mixer` has been moved into a player and playback has started.
     pub fn handle(&self) -> MixerHandle {
-        MixerHandle {
-            shared: Arc::clone(&self.shared),
-            play_position: Arc::clone(&self.play_position),
-        }
+        self.handle.clone()
     }
 
     /// Appends a channel before playback starts, as an incremental alternative to
@@ -263,8 +271,53 @@ impl Mixer {
     }
 }
 
-impl MixerHandle {
-    pub fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool) {
+impl ControlHandleTrait for MixerHandle {
+    fn paused_flag(&self) -> Arc<AtomicBool> {
+        self.control.paused_flag()
+    }
+
+    fn finished_flag(&self) -> Arc<AtomicBool> {
+        self.control.finished_flag()
+    }
+
+    fn pause(&self) {
+        self.control.pause()
+    }
+
+    fn resume(&self) {
+        self.control.resume()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.control.is_paused()
+    }
+
+    fn stop(&self) -> Result<(), StreamErr> {
+        self.control.stop()
+    }
+
+    fn seek(&self, time: f64) -> Result<(), StreamErr> {
+        self.control.seek(time)
+    }
+
+    fn rewind(&self) -> Result<(), StreamErr> {
+        self.control.rewind()
+    }
+
+    fn add_gain_function(
+        &self,
+        function: Arc<dyn Fn(usize) -> f32 + Send + Sync>,
+    ) -> Result<(), StreamErr> {
+        self.control.add_gain_function(function)
+    }
+
+    fn remove_gain_function(&self) -> Result<(), StreamErr> {
+        self.control.remove_gain_function()
+    }
+}
+
+impl MixerHandleTrait for MixerHandle {
+    fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool) {
         let shared = self.shared.lock().unwrap();
         if let Some(cmd_tx) = &shared.command_tx {
             let respawned_streamer = streamer.respawn().unwrap();
@@ -274,7 +327,7 @@ impl MixerHandle {
         }
     }
 
-    pub fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration) {
+    fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration) {
         //TODO this will add to the streamer_elements_mut, but will not call add, instead that will be scheduled
         //the question is should that be scheduled in "mixer media time" or "player absolute time"
         //for the time being let it be mixer time(media time)
@@ -286,12 +339,15 @@ impl MixerHandle {
         }
     }
 
-    pub fn stop_channel(&self, ch_no: usize) {
+    fn stop_channel(&self, ch_no: usize) {
         let shared = self.shared.lock().unwrap();
         if let Some(tx) = &shared.command_tx {
             tx.send(MixerCommand::Stop(ch_no)).unwrap_or(());
         }
     }
+}
+
+impl MixerHandle {
     pub(crate) fn add_stop_others(
         &self,
         streamer: Box<dyn Streamer>,
@@ -338,7 +394,7 @@ impl Streamer for Mixer {
         // player_status and stream_notifier must be published too: without them
         // MixerHandle::add's guard never matches and it silently drops the streamer.
         {
-            let mut shared = self.shared.lock().unwrap();
+            let mut shared = self.handle.shared.lock().unwrap();
             shared.command_tx = self.command_tx.clone();
             shared.sync_sender = self.sync_sender.clone();
             shared.player_status = Some(player_status.clone());
@@ -379,11 +435,11 @@ impl Streamer for Mixer {
 
         let streamer_elements_mut = Arc::new(Mutex::new(streamer_elements));
 
-        let finished = self.control.finished_flag();
+        let finished = self.handle.control.finished_flag();
         let stopped = Arc::clone(&self.stopped);
-        let paused = self.control.paused_flag();
+        let paused = self.handle.control.paused_flag();
         let control_rx = self.control_rx.take();
-        let play_position = Arc::clone(&self.play_position);
+        let play_position = Arc::clone(&self.handle.play_position);
 
         let normalize_gain = self.normalize_gain;
 
@@ -556,11 +612,11 @@ impl Streamer for Mixer {
     }
 
     fn finished_flag(&self) -> Arc<AtomicBool> {
-        self.control.finished_flag()
+        self.handle.control.finished_flag()
     }
 
     fn control_handle(&self) -> ControlHandle {
-        self.control.clone()
+        self.handle.control.clone()
     }
 
     fn get_duration(&self) -> Option<f64> {

@@ -1,5 +1,5 @@
 use crate::streamer::{
-    ControlCommand, ControlHandle, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
+    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
     StreamerInputInfo,
 };
 use audioadapter_buffers::direct::InterleavedSlice;

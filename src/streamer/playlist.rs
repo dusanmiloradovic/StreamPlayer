@@ -1,8 +1,8 @@
 use crate::stream_player::{PlayerStatus, StreamNotify};
-use crate::streamer::mixer::{Mixer, MixerHandle};
+use crate::streamer::mixer::{Mixer, MixerHandle, MixerHandleTrait};
 use crate::streamer::utils::{f_fadein_linear, f_fadein_log, f_fadeout_linear, f_fadeout_log};
 use crate::streamer::{
-    ControlCommand, ControlHandle, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
+    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
     StreamerInputInfo, add_callback,
 };
 use crossbeam_channel::Sender;
