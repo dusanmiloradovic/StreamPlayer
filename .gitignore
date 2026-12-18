@@ -2,3 +2,11 @@
 .idea
 *.*#
 
+
+# Example projects
+/examples/test-project/target/
+/examples/mixer-player/src-tauri/target/
+/examples/mixer-player/src-tauri/gen/schemas/
+/examples/mixer-player/node_modules/
+/examples/mixer-player/dist/
+/examples/mixer-player/*.log
