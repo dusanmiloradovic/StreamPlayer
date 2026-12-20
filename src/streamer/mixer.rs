@@ -1,7 +1,7 @@
 use crate::stream_player::PlayerStatus;
 use crate::streamer::{
-    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
-    StreamerInputInfo, add_callback,
+    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr,
+    Streamer, StreamerInputInfo, add_callback,
 };
 use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
@@ -91,7 +91,6 @@ fn apply_to_children(
 // I am keeping the streamers below in the struct intact, and before playing I am respawing. We don't need to keep a separate list of Streamers like we are doing now in playlist.rs
 // We will get the streamers by index from the vector when required
 pub struct Mixer {
-    streamers: Vec<Box<dyn Streamer>>,
     weights: Vec<Arc<AtomicU32>>,
     stopped: Arc<AtomicBool>,
     command_tx: Option<Sender<MixerCommand>>,
@@ -112,11 +111,15 @@ struct MixerShared {
     command_tx: Option<Sender<MixerCommand>>,
     sync_sender: Option<Sender<usize>>,
     player_status: Option<PlayerStatus>,
+    streamer_elements: Mutex<Vec<MixerStreamerElement>>,
+    // we need also to add (or remove from ) to the mixer before it
+    // starts playing, this is to avoid having to duplicate methods and data
+    // MixerStreamerElement is immutable
 }
 
-/// A handle to a `Mixer` that can be retained by the caller after the `Mixer`
-/// is moved into a player. Allows adding/removing channels while playback is
-/// running.
+// We need to move the Mixer when player starts playing, so this struct will hold the shared data that will be used
+// to change the stream after that point. To avoid having duplicate functions, all the functions will be exposed
+// through MixerHandleTrait, regardless is it Mixer playing yet or not
 #[derive(Clone)]
 pub struct MixerHandle {
     // Shared state so MixerHandle can access channels after Mixer is moved.
@@ -128,7 +131,7 @@ pub struct MixerHandle {
     control: ControlHandle,
 }
 
-/// Channel management on top of the mixer's transport controls.
+// all the user operations on Mixer are defined here
 pub trait MixerHandleTrait: ControlHandleTrait {
     fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool);
     fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration);
@@ -136,7 +139,7 @@ pub trait MixerHandleTrait: ControlHandleTrait {
 }
 
 //this should keep all the required streamer elements
-//most importangly, it keeps the position relative to the mixer
+//most important, it keeps the position relative to the mixer
 //and the relative position of the child
 // for example if {pos:2, rel_pos:3}, this element is added to the mixer after 2s, and its rewinded to 3s
 // the position is relative to the play time of the mixer (not the player)
@@ -145,8 +148,6 @@ struct MixerStreamerElement {
     streamer: Box<dyn Streamer>,
     pos: Duration,
     rel_pos: Duration,
-    // weight: u32, // weights can be changed dynamically, so that is kept separate, this whole structure
-    // should be immutable
     ix: usize, // still not sure if this is needed. The point is that we want to reuse the arrays
                // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
                // and the same slot reused.
@@ -163,9 +164,19 @@ impl Mixer {
             .map(|x| Arc::new(AtomicU32::new(x)))
             .collect();
         let (control, control_rx) = ControlHandle::new();
+        let mut _streamers = streamers;
         let player_status = None;
+        let streamer_elements: Vec<_> = _streamers
+            .drain(..)
+            .enumerate()
+            .map(|(ix, streamer)| MixerStreamerElement {
+                streamer,
+                pos: Duration::from_millis(0),
+                rel_pos: Duration::from_millis(0),
+                ix,
+            })
+            .collect();
         Self {
-            streamers,
             weights,
             stopped: Arc::new(AtomicBool::new(false)),
             command_tx: None,
@@ -176,6 +187,7 @@ impl Mixer {
                     command_tx: None,
                     sync_sender: None,
                     player_status,
+                    streamer_elements: Mutex::new(streamer_elements),
                 })),
                 play_position: Arc::new(AtomicUsize::new(0)),
                 control,
@@ -239,7 +251,7 @@ impl Mixer {
         w: &Arc<AtomicU32>,
         player_status_clone: PlayerStatus,
     ) {
-        let mut s = sref.streamer.respawn().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
+        let mut s = sref.streamer.get_copy().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
         let index = Arc::new(AtomicUsize::new(0));
         let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
         let finished = s.finished_flag();
@@ -320,7 +332,7 @@ impl MixerHandleTrait for MixerHandle {
     fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool) {
         let shared = self.shared.lock().unwrap();
         if let Some(cmd_tx) = &shared.command_tx {
-            let respawned_streamer = streamer.respawn().unwrap();
+            let respawned_streamer = streamer.get_copy().unwrap();
             cmd_tx
                 .send(MixerCommand::AddChild(respawned_streamer, weight, true))
                 .unwrap_or(());
@@ -378,27 +390,17 @@ impl Streamer for Mixer {
         self.command_tx = Some(cmd_tx);
         self.sync_sender = Some(sync_sender.clone());
 
-        let mut streamer_elements: Vec<_> = self
-            .streamers
-            .drain(..)
-            .enumerate()
-            .map(|(ix, streamer)| MixerStreamerElement {
-                streamer,
-                pos: Duration::from_millis(0),
-                rel_pos: Duration::from_millis(0),
-                ix,
-            })
-            .collect();
-
         // Publish channels to the shared state so MixerHandle can use them.
         // player_status and stream_notifier must be published too: without them
         // MixerHandle::add's guard never matches and it silently drops the streamer.
-        {
-            let mut shared = self.handle.shared.lock().unwrap();
+        let arc_shared = Arc::clone(&self.handle.shared);
+        let mut shared = arc_shared.lock().unwrap();
+        let mut streamer_elements = {
             shared.command_tx = self.command_tx.clone();
             shared.sync_sender = self.sync_sender.clone();
             shared.player_status = Some(player_status.clone());
-        }
+            &shared.streamer_elements
+        };
 
         // These Vecs are owned exclusively by the mixing thread. The Add command
         // arm appends to them directly — no locking required.
@@ -416,24 +418,30 @@ impl Streamer for Mixer {
         // TODO probably this needs to reset on pause/resume, but think one more time
 
         // we need to measure positions against player elapsed samples, the callbacks will be in absoulute play time
+        {
+            for (sref, w) in streamer_elements
+                .lock()
+                .unwrap()
+                .iter()
+                .zip(self.weights.iter())
+            {
+                let player_status_clone = player_status.clone();
 
-        for (sref, w) in streamer_elements.iter().zip(self.weights.iter()) {
-            let player_status_clone = player_status.clone();
-
-            Self::play_child(
-                sync_sender.clone(),
-                &mut indices,
-                &mut shared_bufs,
-                &mut finished_flags,
-                &mut weights,
-                &mut children_control,
-                sref,
-                w,
-                player_status_clone,
-            );
+                Self::play_child(
+                    sync_sender.clone(),
+                    &mut indices,
+                    &mut shared_bufs,
+                    &mut finished_flags,
+                    &mut weights,
+                    &mut children_control,
+                    sref,
+                    w,
+                    player_status_clone,
+                );
+            }
         }
 
-        let streamer_elements_mut = Arc::new(Mutex::new(streamer_elements));
+        // let streamer_elements_mut = Arc::new(streamer_elements);
 
         let finished = self.handle.control.finished_flag();
         let stopped = Arc::clone(&self.stopped);
@@ -443,6 +451,7 @@ impl Streamer for Mixer {
 
         let normalize_gain = self.normalize_gain;
 
+        let shared_clone = Arc::clone(&self.handle.shared);
         thread::spawn(move || -> Result<(), StreamErr> {
             let control_rx = control_rx.ok_or(StreamErr::AlreadyPlaying)?;
             let mut prev_index = 0usize;
@@ -533,7 +542,8 @@ impl Streamer for Mixer {
                             }
                             MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
                                 let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Ordering::Relaxed),false);
-                                let mut st_el  = streamer_elements_mut.lock().unwrap();
+                                 let mut shared = shared_clone.lock().unwrap();
+                                 let mut st_el = shared.streamer_elements.lock().unwrap();
                                  let streamer_el= MixerStreamerElement{
                                         streamer,
                                         pos: when ,
@@ -557,11 +567,12 @@ impl Streamer for Mixer {
 
                             }
                             MixerCommand::ScheduleAddChild(streamer,weight,when)=>{
-                                let mut st_el  = streamer_elements_mut.lock().unwrap();
+                                 let mut shared = shared_clone.lock().unwrap();
+                                 let mut st_el = shared.streamer_elements.lock().unwrap();
                                 let _c = cmd_tx_clone.clone();
-                                let _s = streamer.respawn().unwrap();
+                                let _s = streamer.get_copy().unwrap();
                                 let cb: Box<dyn Fn()+Send> = Box::new(move||{
-                                    if let Ok(str_respawned)=streamer.respawn(){
+                                    if let Ok(str_respawned)=streamer.get_copy(){
                                     let _= _c.send(MixerCommand::AddChild(str_respawned,weight,false));
                                     }
                                 });
@@ -644,7 +655,7 @@ impl Streamer for Mixer {
         Arc::clone(&self.last_seek_position)
     }
 
-    fn respawn(&self) -> Result<Box<dyn Streamer>, StreamErr> {
+    fn get_copy(&self) -> Result<Box<dyn Streamer>, StreamErr> {
         let respawned_streamers = self
             .streamers
             .iter()

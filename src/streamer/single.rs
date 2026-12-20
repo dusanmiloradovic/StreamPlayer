@@ -1,6 +1,6 @@
 use crate::streamer::{
-    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr, Streamer,
-    StreamerInputInfo,
+    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr,
+    Streamer, StreamerInputInfo,
 };
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
@@ -9,8 +9,8 @@ use std::fs::File;
 use std::io::ErrorKind::UnexpectedEof;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Acquire;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::thread::JoinHandle;
@@ -128,7 +128,7 @@ fn resample(
 
 impl SingleStreamer {
     pub fn new(streamer_source: StreamerSource, mime_type: String) -> Result<Self, StreamErr> {
-        let (control, command_rx) = ControlHandle::new();
+        let (control, command_rx) = ControlHandle::new(None);
         Ok(Self {
             streamer_source,
             mime_type,
@@ -424,6 +424,17 @@ impl Streamer for SingleStreamer {
         })
     }
 
+    fn control_handle(&self) -> ControlHandle {
+        self.control.clone()
+    }
+
+    fn get_copy(&self) -> Result<Box<dyn Streamer>, StreamErr> {
+        Ok(Box::new(SingleStreamer::new(
+            self.streamer_source.clone(),
+            self.mime_type.clone(),
+        )?))
+    }
+
     fn get_input_info(&self) -> Result<Cow<'_, StreamerInputInfo>, StreamErr> {
         if let Some(input_info) = &self.streamer_input_info {
             Ok(Cow::Borrowed(input_info))
@@ -432,37 +443,5 @@ impl Streamer for SingleStreamer {
             let input_info = Self::get_input_info_from_probe(&probed)?;
             Ok(Cow::Owned(input_info))
         }
-    }
-
-    fn get_output_info(&self) -> Option<DeviceOutputInfo> {
-        self.output_info.clone()
-    }
-
-    fn finished_flag(&self) -> Arc<AtomicBool> {
-        self.control.finished_flag()
-    }
-
-    fn control_handle(&self) -> ControlHandle {
-        self.control.clone()
-    }
-
-    fn get_duration(&self) -> Option<f64> {
-        // TODO this will be moved to the separate handler, see if we can do this, or have only static info
-        let ii = self.get_input_info();
-        if ii.is_err() {
-            return None;
-        }
-        ii.unwrap().duration
-    }
-
-    fn last_seek_position(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.last_seek_position)
-    }
-
-    fn respawn(&self) -> Result<Box<dyn Streamer>, StreamErr> {
-        Ok(Box::new(SingleStreamer::new(
-            self.streamer_source.clone(),
-            self.mime_type.clone(),
-        )?))
     }
 }

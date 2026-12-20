@@ -20,7 +20,6 @@ pub struct StreamPlayerImpl {
     next_sample_callback: Arc<AtomicU64>,
     sample_callbacks: Arc<Mutex<BTreeSet<u64>>>,
     device_output_info: DeviceOutputInfo,
-    last_seek_position: Arc<AtomicU64>,
 }
 
 pub fn new_stream_player(
@@ -106,7 +105,6 @@ impl StreamPlayerImpl {
         );
         let config = config_range.with_sample_rate(closest);
         let default_sample_rate = config.sample_rate();
-        let last_seek_position = streamer.last_seek_position();
 
         Ok(Self {
             device_output_info: DeviceOutputInfo {
@@ -120,7 +118,6 @@ impl StreamPlayerImpl {
             elapsed_samples: Arc::new(AtomicU64::new(0)),
             next_sample_callback: Arc::new(AtomicU64::new(0)),
             sample_callbacks: Arc::new(Mutex::new(BTreeSet::new())),
-            last_seek_position,
         })
     }
 

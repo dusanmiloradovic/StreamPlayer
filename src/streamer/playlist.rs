@@ -70,7 +70,7 @@ fn loop_no_crossfade(
         let new_control_handler = curr.control_handle();
         let mut guard = current_handle.lock().unwrap();
         *guard = Some(new_control_handler);
-        let respawned = curr.respawn();
+        let respawned = curr.get_copy();
         if let Ok(respawned) = respawned {
             passed_streams.lock().unwrap().push(respawned);
         }
@@ -152,7 +152,7 @@ fn schedule_crossfade(
             }
             q.remove(0)
         };
-        let respawned = next.respawn();
+        let respawned = next.get_copy();
         // we have to clone ("re-spawn") in advance, because handle.add consumes next
         if let Ok(respawned) = respawned {
             ctx_cb.respawned.lock().unwrap().push(respawned);
@@ -364,7 +364,7 @@ impl Streamer for PlayListStreamer {
         let mut chl = ch_clone.lock().unwrap();
         *chl = Some(mixer.control_handle());
         mixer_handle = Some(handle.clone());
-        let rs = mixer.respawn();
+        let rs = mixer.get_copy();
         if let Ok(rs) = rs {
             respawned_streamers.lock().unwrap().push(rs);
             // This should be at pos 0, TODO do we need to ensure that?
@@ -412,13 +412,13 @@ impl Streamer for PlayListStreamer {
         todo!()
     }
 
-    fn respawn(&self) -> Result<Box<dyn Streamer>, StreamErr> {
+    fn get_copy(&self) -> Result<Box<dyn Streamer>, StreamErr> {
         let respawned = self
             .streamers
             .lock()
             .unwrap()
             .iter()
-            .map(|s| s.respawn())
+            .map(|s| s.get_copy())
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Box::new(PlayListStreamer::new(
             respawned,

@@ -1,4 +1,4 @@
-use crate::stream_player::{PlayerStatus, StreamNotify};
+use crate::stream_player::PlayerStatus;
 use crossbeam_channel::{Sender, bounded};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -297,6 +297,7 @@ pub trait ControlHandleTrait {
         function: Arc<dyn Fn(usize) -> f32 + Send + Sync>,
     ) -> Result<(), StreamErr>;
     fn remove_gain_function(&self) -> Result<(), StreamErr>;
+    fn get_duration(&self) -> Option<f64>;
 }
 
 #[derive(Clone)]
@@ -304,18 +305,22 @@ pub struct ControlHandle {
     paused: Arc<AtomicBool>,
     finished: Arc<AtomicBool>, // blocking command sending if the holding streamer is finished
     command_tx: Sender<ControlCommand>,
+    duration: Arc<Mutex<Option<f64>>>, //can be changed dynamically (like in mixer and playlist)
 }
 
 impl ControlHandle {
     /// Creates a handle together with the receiver that the owning streamer's
     /// `play()` loop must drain.
-    pub fn new() -> (ControlHandle, crossbeam_channel::Receiver<ControlCommand>) {
+    pub fn new(
+        initial_duration: Option<f64>,
+    ) -> (ControlHandle, crossbeam_channel::Receiver<ControlCommand>) {
         let (command_tx, command_rx) = bounded(4);
         (
             ControlHandle {
                 paused: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
                 command_tx,
+                duration: Arc::new(Mutex::new(initial_duration)),
             },
             command_rx,
         )
@@ -379,6 +384,10 @@ impl ControlHandleTrait for ControlHandle {
     fn remove_gain_function(&self) -> Result<(), StreamErr> {
         self.send(ControlCommand::RemoveGainFunction)
     }
+
+    fn get_duration(&self) -> Option<f64> {
+        *self.duration.lock().unwrap()
+    }
 }
 
 pub trait Streamer: Send {
@@ -388,18 +397,13 @@ pub trait Streamer: Send {
         player_status: PlayerStatus, // contains DeviceOutputInfo and also playing times arc atomics
         sender: SyncSender<Vec<f32>>,
     ) -> JoinHandle<Result<(), StreamErr>>;
-    fn get_input_info(&self) -> Result<Cow<'_, StreamerInputInfo>, StreamErr>;
-    // TODO *decoded.spec.rate holds always the decoded sample rate, maybe use that as alternative
-    fn get_output_info(&self) -> Option<DeviceOutputInfo>;
-    fn finished_flag(&self) -> Arc<AtomicBool>;
-    /// Cloneable transport-control surface (stop/pause/resume/seek/rewind),
-    /// safe to capture in a sample callback.
     fn control_handle(&self) -> ControlHandle;
-    fn get_duration(&self) -> Option<f64>;
-    fn last_seek_position(&self) -> Arc<AtomicU64>;
-    fn respawn(&self) -> Result<Box<dyn Streamer>, StreamErr>; // it gives a copy of the streamer
-    // currently it will only be done in playlist. respawn has to be done before streamer is moved, but "activation"
-    // has to be done only when original streamer is finished
+    fn get_copy(&self) -> Result<Box<dyn Streamer>, StreamErr>;
+    fn get_input_info(&self) -> Result<Cow<'_, StreamerInputInfo>, StreamErr>;
+    // Once the streamer moves into the player it is not available anymore
+    // We move only the main streamer into player
+    // For child streamers, we keep the original version of stream instances intact, and move only copies
+    // so we can do forward/rewind (means stop all the instances, get the new ones, etc...) in mixer and playlist
 }
 
 #[derive(Clone)]

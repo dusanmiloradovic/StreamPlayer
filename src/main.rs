@@ -1,6 +1,6 @@
 use audio_learn::streamer::mixer::Mixer;
 use audio_learn::streamer::single::{SingleStreamer, StreamerSource};
-use audio_learn::streamer::{Streamer, add_callback};
+use audio_learn::streamer::{add_callback, ControlHandleTrait, Streamer};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -166,6 +166,7 @@ fn run_mixer() {
     .expect("TODO: panic message");
     let mut player =
         stream_player::new_stream_player(Box::new(mixer), BitRateInfo::Streamer).unwrap();
+    
     add_callback(
         Duration::from_secs(25),
         Box::new(move || {
