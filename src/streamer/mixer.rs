@@ -163,7 +163,29 @@ impl Mixer {
             .into_iter()
             .map(|x| Arc::new(AtomicU32::new(x)))
             .collect();
-        let (control, control_rx) = ControlHandle::new();
+        let duration = {
+            let mut _d = None;
+            for d in &streamers {
+                let dur = d.control_handle().get_duration();
+                if dur.is_none() {
+                    break;
+                }
+                if _d == None {
+                    _d = dur;
+                } else {
+                    let dd = dur.unwrap();
+                    if dd > _d.unwrap() {
+                        _d = Some(dd);
+                    }
+                }
+            }
+            _d
+        };
+        // TODO this is initial duration, when adding new recalculate duration
+        // also one important thing is that when we add into the future, it can't be
+        // after the current duration, because mixer will stop playing then(all the buffer sources should be active)
+        // so we need  a resrtiction on that
+        let (control, control_rx) = ControlHandle::new(duration);
         let mut _streamers = streamers;
         let player_status = None;
         let streamer_elements: Vec<_> = _streamers

@@ -126,61 +126,74 @@ fn resample(
     }
 }
 
+fn get_probe(
+    streamer_source: &StreamerSource,
+    mime_type: &str,
+) -> Result<(ProbeResult, bool), StreamErr> {
+    let ms = get_media_source_from_stream_source(&streamer_source);
+    let mss = MediaSourceStream::new(ms, Default::default());
+    let seekable = mss.is_seekable();
+    let mut hint = Hint::new();
+    hint.mime_type(&mime_type);
+    let meta_opts: MetadataOptions = Default::default();
+    let fmt_opts: FormatOptions = Default::default();
+
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &fmt_opts, &meta_opts)
+        .map_err(|_| StreamErr::UnsupportedFormat)?;
+    Ok((probed, seekable))
+}
+
+fn get_input_info_from_probe(probed: &ProbeResult) -> Result<StreamerInputInfo, StreamErr> {
+    let (track_id, sample_rate, channels, codec_params) = {
+        let track = probed
+            .format
+            .default_track()
+            .ok_or(StreamErr::NoAudioTrack)?;
+        let id = track.id;
+        let sr = track
+            .codec_params
+            .sample_rate
+            .ok_or(StreamErr::NoSampleRate)?;
+        let ch = track.codec_params.channels.unwrap().count() as u16;
+        let cp = track.codec_params.clone();
+        (id, sr, ch, cp)
+    };
+    let mut duration = None;
+    if let (Some(tb), Some(n_frames)) = (codec_params.time_base, codec_params.n_frames) {
+        let t = tb.calc_time(n_frames);
+        duration = Some(t.seconds as f64 + t.frac);
+    }
+    Ok(StreamerInputInfo {
+        track_id,
+        channels,
+        sample_rate,
+        duration,
+        codec_params,
+    })
+}
+
 impl SingleStreamer {
     pub fn new(streamer_source: StreamerSource, mime_type: String) -> Result<Self, StreamErr> {
-        let (control, command_rx) = ControlHandle::new(None);
+        let mut duration: Option<f64> = None;
+        let mut streamer_input_info = None;
+        let _probed = get_probe(&streamer_source, &mime_type); //TODO does this introduce any delay? if so, maybe there should be a probe method option, to get the duration
+        if let Ok((probe_result, _)) = _probed {
+            let _input_info = get_input_info_from_probe(&probe_result);
+            if let Ok(input_info) = _input_info {
+                duration = input_info.duration;
+                streamer_input_info = Some(input_info);
+            }
+        }
+        let (control, command_rx) = ControlHandle::new(duration);
         Ok(Self {
             streamer_source,
             mime_type,
             control,
             command_rx: Some(command_rx),
-            streamer_input_info: None,
+            streamer_input_info,
             output_info: None,
             last_seek_position: Arc::new(AtomicU64::new(NO_SEEK)),
-        })
-    }
-
-    fn get_probe(&self) -> Result<(ProbeResult, bool), StreamErr> {
-        let ms = get_media_source_from_stream_source(&self.streamer_source);
-        let mss = MediaSourceStream::new(ms, Default::default());
-        let seekable = mss.is_seekable();
-        let mut hint = Hint::new();
-        hint.mime_type(&self.mime_type);
-        let meta_opts: MetadataOptions = Default::default();
-        let fmt_opts: FormatOptions = Default::default();
-
-        let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &fmt_opts, &meta_opts)
-            .map_err(|_| StreamErr::UnsupportedFormat)?;
-        Ok((probed, seekable))
-    }
-
-    fn get_input_info_from_probe(probed: &ProbeResult) -> Result<StreamerInputInfo, StreamErr> {
-        let (track_id, sample_rate, channels, codec_params) = {
-            let track = probed
-                .format
-                .default_track()
-                .ok_or(StreamErr::NoAudioTrack)?;
-            let id = track.id;
-            let sr = track
-                .codec_params
-                .sample_rate
-                .ok_or(StreamErr::NoSampleRate)?;
-            let ch = track.codec_params.channels.unwrap().count() as u16;
-            let cp = track.codec_params.clone();
-            (id, sr, ch, cp)
-        };
-        let mut duration = None;
-        if let (Some(tb), Some(n_frames)) = (codec_params.time_base, codec_params.n_frames) {
-            let t = tb.calc_time(n_frames);
-            duration = Some(t.seconds as f64 + t.frac);
-        }
-        Ok(StreamerInputInfo {
-            track_id,
-            channels,
-            sample_rate,
-            duration,
-            codec_params,
         })
     }
 }
@@ -194,14 +207,14 @@ impl Streamer for SingleStreamer {
     ) -> JoinHandle<Result<(), StreamErr>> {
         let output_info = player_status.device_output_info.clone();
         self.output_info = Some(output_info);
-        let _probed = self.get_probe();
+        let _probed = get_probe(&self.streamer_source, &self.mime_type);
         if _probed.is_err() {
             return thread::spawn(move || {
                 return Err(StreamErr::ProbeError);
             });
         }
         let (probed, seekable) = _probed.unwrap();
-        let _input_info = Self::get_input_info_from_probe(&probed);
+        let _input_info = get_input_info_from_probe(&probed);
         let mut format = probed.format;
         if _input_info.is_err() {
             return thread::spawn(move || {
@@ -232,7 +245,7 @@ impl Streamer for SingleStreamer {
 
         let finished = self.control.finished_flag();
         let paused = self.control.paused_flag();
-        let duration = self.get_duration();
+        let duration = self.control.get_duration();
 
         let last_seek_position = Arc::clone(&self.last_seek_position);
         let time_base = format
@@ -439,8 +452,8 @@ impl Streamer for SingleStreamer {
         if let Some(input_info) = &self.streamer_input_info {
             Ok(Cow::Borrowed(input_info))
         } else {
-            let (probed, _) = self.get_probe()?;
-            let input_info = Self::get_input_info_from_probe(&probed)?;
+            let (probed, _) = get_probe(&self.streamer_source, &self.mime_type)?;
+            let input_info = get_input_info_from_probe(&probed)?;
             Ok(Cow::Owned(input_info))
         }
     }
