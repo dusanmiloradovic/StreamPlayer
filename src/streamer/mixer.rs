@@ -1,11 +1,9 @@
 use crate::stream_player::PlayerStatus;
 use crate::streamer::{
-    ControlCommand, ControlHandle, ControlHandleTrait, DeviceOutputInfo, NO_SEEK, StreamErr,
-    Streamer, StreamerInputInfo, add_callback,
+    ControlCommand, ControlHandle, ControlHandleTrait, NO_SEEK, StreamErr, Streamer, add_callback,
 };
 use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -153,6 +151,32 @@ struct MixerStreamerElement {
                // and the same slot reused.
 }
 
+impl MixerStreamerElement {
+    fn get_copied(&self) -> Result<MixerStreamerElement, StreamErr> {
+        let streamer = self.streamer.get_copy()?;
+        let str_el = Self {
+            streamer,
+            pos: self.pos.clone(),
+            rel_pos: self.rel_pos.clone(),
+            ix: self.ix,
+        };
+        Ok(str_el)
+    }
+}
+
+fn get_duration_from_children<'a>(
+    streamers: impl Iterator<Item = &'a dyn Streamer>,
+) -> Option<f64> {
+    let mut max: Option<f64> = None;
+    for s in streamers {
+        let Some(d) = s.control_handle().get_duration() else {
+            break;
+        };
+        max = Some(max.map_or(d, |m| m.max(d)));
+    }
+    max
+}
+
 impl Mixer {
     pub fn new(streamers: Vec<Box<dyn Streamer>>, weights: Vec<u32>) -> Self {
         // so far if i want another timing(not 0), it has to be done with the add, not in constructor
@@ -163,24 +187,7 @@ impl Mixer {
             .into_iter()
             .map(|x| Arc::new(AtomicU32::new(x)))
             .collect();
-        let duration = {
-            let mut _d = None;
-            for d in &streamers {
-                let dur = d.control_handle().get_duration();
-                if dur.is_none() {
-                    break;
-                }
-                if _d == None {
-                    _d = dur;
-                } else {
-                    let dd = dur.unwrap();
-                    if dd > _d.unwrap() {
-                        _d = Some(dd);
-                    }
-                }
-            }
-            _d
-        };
+        let duration = get_duration_from_children(streamers.iter().map(|s| s.as_ref()));
         // TODO this is initial duration, when adding new recalculate duration
         // also one important thing is that when we add into the future, it can't be
         // after the current duration, because mixer will stop playing then(all the buffer sources should be active)
@@ -235,32 +242,6 @@ impl Mixer {
     /// Appends a channel before playback starts, as an incremental alternative to
     /// passing everything to `new`. Once `play` has been called the mixer is owned
     /// by the player and unreachable as `&mut self`; use `MixerHandle::add` instead.
-    pub fn add(&mut self, streamer: Box<dyn Streamer>, weight: u32) {
-        debug_assert!(
-            self.command_tx.is_none(),
-            "Mixer::add is pre-play only; use MixerHandle::add once playing"
-        );
-        self.streamers.push(streamer);
-        self.weights.push(Arc::new(AtomicU32::new(weight)));
-    }
-
-    pub fn stop_channel(&self, ch_no: usize) {
-        if let Some(tx) = &self.command_tx {
-            tx.send(MixerCommand::Stop(ch_no)).unwrap_or(());
-        }
-    }
-
-    pub fn get_streamers(&self) -> &Vec<Box<dyn Streamer>> {
-        &self.streamers
-    }
-
-    pub fn get_weights(&self) -> Vec<u32> {
-        self.weights.iter().map(|w| w.load(Relaxed)).collect()
-    }
-
-    pub fn set_weight(&mut self, index: usize, weight: u32) {
-        self.weights[index].store(weight, Relaxed);
-    }
 
     fn play_child(
         sync_sender: Sender<usize>,
@@ -347,6 +328,10 @@ impl ControlHandleTrait for MixerHandle {
 
     fn remove_gain_function(&self) -> Result<(), StreamErr> {
         self.control.remove_gain_function()
+    }
+
+    fn get_duration(&self) -> Option<f64> {
+        self.control.get_duration()
     }
 }
 
@@ -636,55 +621,45 @@ impl Streamer for Mixer {
         })
     }
 
-    fn get_input_info(&self) -> Result<Cow<'_, StreamerInputInfo>, StreamErr> {
-        todo!()
-    }
-
-    fn get_output_info(&self) -> Option<DeviceOutputInfo> {
-        todo!()
-    }
-
-    fn finished_flag(&self) -> Arc<AtomicBool> {
-        self.handle.control.finished_flag()
-    }
-
     fn control_handle(&self) -> ControlHandle {
         self.handle.control.clone()
     }
 
-    fn get_duration(&self) -> Option<f64> {
-        // the mix ends when the shortest child ends
-        self.streamers
-            .iter()
-            .filter_map(|s| s.get_duration())
-            .reduce(f64::min)
-    }
-
-    fn last_seek_position(&self) -> Arc<AtomicU64> {
-        /*
-        Since we can introduce dynamically children, we need to keep track of the whole stream
-        TODO handle the seek commands and save the seek position
-        Also think about the following scenario:
-        I start with couple of streams, play for some time, and then dynamically add a new stream
-        When I call now seek, do I go and set the time of a new stream to be the same as the old ones, or
-        I start from the position it started from when it was added
-        Also , playlist is implemented as mixer underneath, because of this complilcation, let the playlist
-        handle seek directly on child streams not on mixer there
-
-        !! IMPORTANT already mentioned in another comment how to handle seek for children
-        TODO check how last_seek_position is used
-        */
-        Arc::clone(&self.last_seek_position)
-    }
-
     fn get_copy(&self) -> Result<Box<dyn Streamer>, StreamErr> {
-        let respawned_streamers = self
-            .streamers
-            .iter()
-            .map(|s| s.respawn())
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut m = Mixer::new(respawned_streamers, self.get_weights());
-        m.set_normalize_gain(self.normalize_gain);
-        Ok(Box::new(m))
+        let ms = self.handle.shared.lock().unwrap();
+        let streamer_elements = ms.streamer_elements.lock().unwrap();
+        let mut new_streamer_elements: Vec<MixerStreamerElement> = Vec::new();
+        for s in streamer_elements.iter() {
+            let _s = s.get_copied()?;
+            new_streamer_elements.push(_s);
+        }
+        let duration =
+            get_duration_from_children(new_streamer_elements.iter().map(|s| s.streamer.as_ref()));
+        let (control, control_rx) = ControlHandle::new(duration);
+        let s = Self {
+            weights: self
+                .weights
+                .iter()
+                .map(|w| Arc::new(AtomicU32::new(w.load(Relaxed))))
+                .collect(),
+            stopped: Arc::new(AtomicBool::new(false)),
+            command_tx: None,
+            sync_sender: None,
+            control_rx: Some(control_rx),
+            handle: MixerHandle {
+                shared: Arc::new(Mutex::new(MixerShared {
+                    command_tx: None,
+                    sync_sender: None,
+                    player_status: None,
+                    streamer_elements: Mutex::new(new_streamer_elements),
+                })),
+                play_position: Arc::new(AtomicUsize::new(0)),
+                control,
+            },
+            normalize_gain: true,
+            last_seek_position: Arc::new(AtomicU64::new(NO_SEEK)),
+        };
+
+        Ok(Box::new(s))
     }
 }

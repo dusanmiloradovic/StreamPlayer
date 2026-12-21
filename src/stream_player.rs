@@ -48,7 +48,7 @@ enum StreamCommand {
 }
 
 pub enum BitRateInfo {
-    Streamer,
+    //Streamer, // for mixer and playlists, not sure what it is, as one can add a new child anytime, so leave it out for now
     DeviceDefault,
     Manual(u32, u16),
 }
@@ -66,7 +66,6 @@ impl StreamPlayerImpl {
         streamer: Box<dyn Streamer + Send>,
         bit_rate_info: BitRateInfo,
     ) -> Result<Self, StreamErr> {
-        let input_info = streamer.get_input_info();
         let host = default_host();
         let device = host
             .default_output_device()
@@ -80,17 +79,6 @@ impl StreamPlayerImpl {
                 default_output_config.sample_rate(),
                 default_output_config.channels(),
             ),
-            BitRateInfo::Streamer => {
-                if input_info.is_err() {
-                    (
-                        default_output_config.sample_rate(),
-                        default_output_config.channels(),
-                    )
-                } else {
-                    let ii = input_info?;
-                    (ii.sample_rate, ii.channels)
-                }
-            }
         };
 
         let config_range = device
@@ -320,7 +308,11 @@ impl PlayerStatus {
             / 1000
     }
 
-    pub fn adjust_duration_to_player_time(&self, start_elapsed_samples: u64, duration: &Duration) -> Duration {
+    pub fn adjust_duration_to_player_time(
+        &self,
+        start_elapsed_samples: u64,
+        duration: &Duration,
+    ) -> Duration {
         // duration is the media time, and its measured against start_elapsed_samples(that comes from streamer)
         // we need to offset that with the actual elapsed samples, so we get the player time
         let offset_duration = self.get_relative_play_time(start_elapsed_samples, false);

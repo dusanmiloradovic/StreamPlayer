@@ -447,14 +447,5 @@ impl Streamer for SingleStreamer {
             self.mime_type.clone(),
         )?))
     }
-
-    fn get_input_info(&self) -> Result<Cow<'_, StreamerInputInfo>, StreamErr> {
-        if let Some(input_info) = &self.streamer_input_info {
-            Ok(Cow::Borrowed(input_info))
-        } else {
-            let (probed, _) = get_probe(&self.streamer_source, &self.mime_type)?;
-            let input_info = get_input_info_from_probe(&probed)?;
-            Ok(Cow::Owned(input_info))
-        }
-    }
+    
 }

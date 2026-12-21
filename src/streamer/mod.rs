@@ -399,7 +399,6 @@ pub trait Streamer: Send {
     ) -> JoinHandle<Result<(), StreamErr>>;
     fn control_handle(&self) -> ControlHandle;
     fn get_copy(&self) -> Result<Box<dyn Streamer>, StreamErr>;
-    fn get_input_info(&self) -> Result<Cow<'_, StreamerInputInfo>, StreamErr>;
     // Once the streamer moves into the player it is not available anymore
     // We move only the main streamer into player
     // For child streamers, we keep the original version of stream instances intact, and move only copies
