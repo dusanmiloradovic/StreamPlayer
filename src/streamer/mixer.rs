@@ -461,6 +461,14 @@ impl Streamer for Mixer {
         // we need to measure positions against player elapsed samples, the callbacks will be in absoulute play time
         // TODO: streamer elements chould have been added or scheduled before we even started the play
         // play just the ready streamers, and schedule everything else
+        // TODO: more general, create a function that will taker an offset_time (that will be used in rewind)
+        // and then go through streamer elements, filter out the ones that already passed (media time + offset)
+        // will be greater then their start_time+duration, then select the ones that should be played after the rewind
+        // and forward to the position of streamers for child streamers
+        // the rest that are not to be played yet, schedule
+        // TODO in case it wasn't yet started, there is nothing to be done
+        // but if rewind, for this we need to stop all the receiving, stop the child streamers
+        // and start from the scratch, with the offset to rewind each child 
         {
             for (sref, w) in streamer_elements
                 .lock()
