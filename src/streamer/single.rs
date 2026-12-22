@@ -4,13 +4,12 @@ use crate::streamer::{
 };
 use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::ErrorKind::UnexpectedEof;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Acquire;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::thread::JoinHandle;
@@ -185,7 +184,7 @@ impl SingleStreamer {
                 streamer_input_info = Some(input_info);
             }
         }
-        let (control, command_rx) = ControlHandle::new(duration);
+        let (control, command_rx) = ControlHandle::new(duration, Arc::new(AtomicBool::new(false)));
         Ok(Self {
             streamer_source,
             mime_type,
@@ -205,6 +204,7 @@ impl Streamer for SingleStreamer {
         player_status: PlayerStatus,
         sender: SyncSender<Vec<f32>>,
     ) -> JoinHandle<Result<(), StreamErr>> {
+        &self.control.stream_started.store(true, Relaxed);
         let output_info = player_status.device_output_info.clone();
         self.output_info = Some(output_info);
         let _probed = get_probe(&self.streamer_source, &self.mime_type);
@@ -447,5 +447,4 @@ impl Streamer for SingleStreamer {
             self.mime_type.clone(),
         )?))
     }
-    
 }

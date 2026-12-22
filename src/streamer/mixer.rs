@@ -106,6 +106,7 @@ pub struct Mixer {
 }
 
 struct MixerShared {
+    playing: Arc<AtomicBool>, // if mixer didn't start playing yet, we can't send the commands, they will be ignored
     command_tx: Option<Sender<MixerCommand>>,
     sync_sender: Option<Sender<usize>>,
     player_status: Option<PlayerStatus>,
@@ -131,9 +132,19 @@ pub struct MixerHandle {
 
 // all the user operations on Mixer are defined here
 pub trait MixerHandleTrait: ControlHandleTrait {
-    fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool);
-    fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration);
-    fn stop_channel(&self, ch_no: usize);
+    fn add(
+        &self,
+        streamer: Box<dyn Streamer>,
+        weight: u32,
+        auto_seek: bool,
+    ) -> Result<(), StreamErr>;
+    fn schedule_add(
+        &self,
+        streamer: Box<dyn Streamer>,
+        weight: u32,
+        when: Duration,
+    ) -> Result<(), StreamErr>;
+    fn stop_channel(&self, ch_no: usize) -> Result<(), StreamErr>;
 }
 
 //this should keep all the required streamer elements
@@ -192,7 +203,9 @@ impl Mixer {
         // also one important thing is that when we add into the future, it can't be
         // after the current duration, because mixer will stop playing then(all the buffer sources should be active)
         // so we need  a resrtiction on that
-        let (control, control_rx) = ControlHandle::new(duration);
+        let playing = Arc::new(AtomicBool::new(false));
+        // TODO maybe we just need this in mod.rs, if not required remove it from shared mixer struct
+        let (control, control_rx) = ControlHandle::new(duration, Arc::clone(&playing));
         let mut _streamers = streamers;
         let player_status = None;
         let streamer_elements: Vec<_> = _streamers
@@ -213,6 +226,7 @@ impl Mixer {
             control_rx: Some(control_rx),
             handle: MixerHandle {
                 shared: Arc::new(Mutex::new(MixerShared {
+                    playing,
                     command_tx: None,
                     sync_sender: None,
                     player_status,
@@ -257,7 +271,8 @@ impl Mixer {
         let mut s = sref.streamer.get_copy().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
         let index = Arc::new(AtomicUsize::new(0));
         let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
-        let finished = s.finished_flag();
+
+        let finished = s.control_handle().finished;
         let control = s.control_handle();
 
         let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
@@ -295,11 +310,11 @@ impl ControlHandleTrait for MixerHandle {
         self.control.finished_flag()
     }
 
-    fn pause(&self) {
+    fn pause(&self) -> Result<(), StreamErr> {
         self.control.pause()
     }
 
-    fn resume(&self) {
+    fn resume(&self) -> Result<(), StreamErr> {
         self.control.resume()
     }
 
@@ -336,17 +351,35 @@ impl ControlHandleTrait for MixerHandle {
 }
 
 impl MixerHandleTrait for MixerHandle {
-    fn add(&self, streamer: Box<dyn Streamer>, weight: u32, auto_seek: bool) {
+    fn add(
+        &self,
+        streamer: Box<dyn Streamer>,
+        weight: u32,
+        auto_seek: bool,
+    ) -> Result<(), StreamErr> {
         let shared = self.shared.lock().unwrap();
-        if let Some(cmd_tx) = &shared.command_tx {
-            let respawned_streamer = streamer.get_copy().unwrap();
-            cmd_tx
-                .send(MixerCommand::AddChild(respawned_streamer, weight, true))
-                .unwrap_or(());
+        if shared.playing.load(Relaxed) {
+            if let Some(cmd_tx) = &shared.command_tx {
+                let respawned_streamer = streamer.get_copy().unwrap();
+                cmd_tx
+                    .send(MixerCommand::AddChild(respawned_streamer, weight, true))
+                    .unwrap_or(());
+                Ok(())
+            } else {
+                Err(StreamErr::UnknownError)
+            }
+        } else {
+            // TODO add the streamer to the vector
+            Ok(())
         }
     }
 
-    fn schedule_add(&self, streamer: Box<dyn Streamer>, weight: u32, when: Duration) {
+    fn schedule_add(
+        &self,
+        streamer: Box<dyn Streamer>,
+        weight: u32,
+        when: Duration,
+    ) -> Result<(), StreamErr> {
         //TODO this will add to the streamer_elements_mut, but will not call add, instead that will be scheduled
         //the question is should that be scheduled in "mixer media time" or "player absolute time"
         //for the time being let it be mixer time(media time)
@@ -358,7 +391,7 @@ impl MixerHandleTrait for MixerHandle {
         }
     }
 
-    fn stop_channel(&self, ch_no: usize) {
+    fn stop_channel(&self, ch_no: usize) -> Result<(), StreamErr> {
         let shared = self.shared.lock().unwrap();
         if let Some(tx) = &shared.command_tx {
             tx.send(MixerCommand::Stop(ch_no)).unwrap_or(());
@@ -408,6 +441,7 @@ impl Streamer for Mixer {
             shared.player_status = Some(player_status.clone());
             &shared.streamer_elements
         };
+        shared.playing.store(true, Relaxed);
 
         // These Vecs are owned exclusively by the mixing thread. The Add command
         // arm appends to them directly — no locking required.
@@ -425,6 +459,8 @@ impl Streamer for Mixer {
         // TODO probably this needs to reset on pause/resume, but think one more time
 
         // we need to measure positions against player elapsed samples, the callbacks will be in absoulute play time
+        // TODO: streamer elements chould have been added or scheduled before we even started the play
+        // play just the ready streamers, and schedule everything else
         {
             for (sref, w) in streamer_elements
                 .lock()
@@ -583,7 +619,7 @@ impl Streamer for Mixer {
                                     let _= _c.send(MixerCommand::AddChild(str_respawned,weight,false));
                                     }
                                 });
-                                let schedule_when :Duration =player_status.adjust_duration_to_player_time(relative_player_zero_time_samples.load(Ordering::Relaxed),&when); // this converts media time to player time
+                                let schedule_when :Duration =player_status.adjust_duration_to_player_time(relative_player_zero_time_samples.load(Relaxed),&when); // this converts media time to player time
                                 let _ = add_callback(schedule_when,cb, false);
                                 let streamer_el= MixerStreamerElement{
                                     streamer:_s,
@@ -635,7 +671,7 @@ impl Streamer for Mixer {
         }
         let duration =
             get_duration_from_children(new_streamer_elements.iter().map(|s| s.streamer.as_ref()));
-        let (control, control_rx) = ControlHandle::new(duration);
+        let (control, control_rx) = ControlHandle::new(duration, Arc::new(AtomicBool::new(false)));
         let s = Self {
             weights: self
                 .weights
@@ -648,6 +684,7 @@ impl Streamer for Mixer {
             control_rx: Some(control_rx),
             handle: MixerHandle {
                 shared: Arc::new(Mutex::new(MixerShared {
+                    playing: Arc::new(AtomicBool::new(false)),
                     command_tx: None,
                     sync_sender: None,
                     player_status: None,

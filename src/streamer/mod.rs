@@ -1,9 +1,8 @@
 use crate::stream_player::PlayerStatus;
 use crossbeam_channel::{Sender, bounded};
-use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -286,8 +285,8 @@ pub trait ControlHandleTrait {
     /// The shared pause flag, honored by the owning streamer's play loop.
     fn paused_flag(&self) -> Arc<AtomicBool>;
     fn finished_flag(&self) -> Arc<AtomicBool>;
-    fn pause(&self);
-    fn resume(&self);
+    fn pause(&self) -> Result<(), StreamErr>;
+    fn resume(&self) -> Result<(), StreamErr>;
     fn is_paused(&self) -> bool;
     fn stop(&self) -> Result<(), StreamErr>;
     fn seek(&self, time: f64) -> Result<(), StreamErr>;
@@ -306,6 +305,7 @@ pub struct ControlHandle {
     finished: Arc<AtomicBool>, // blocking command sending if the holding streamer is finished
     command_tx: Sender<ControlCommand>,
     duration: Arc<Mutex<Option<f64>>>, //can be changed dynamically (like in mixer and playlist)
+    stream_started: Arc<AtomicBool>,
 }
 
 impl ControlHandle {
@@ -313,6 +313,7 @@ impl ControlHandle {
     /// `play()` loop must drain.
     pub fn new(
         initial_duration: Option<f64>,
+        stream_started: Arc<AtomicBool>, //when the stream is not yet started, most of the commands will result in error (pause, stop, seek, etc)
     ) -> (ControlHandle, crossbeam_channel::Receiver<ControlCommand>) {
         let (command_tx, command_rx) = bounded(4);
         (
@@ -321,6 +322,7 @@ impl ControlHandle {
                 finished: Arc::new(AtomicBool::new(false)),
                 command_tx,
                 duration: Arc::new(Mutex::new(initial_duration)),
+                stream_started,
             },
             command_rx,
         )
@@ -349,12 +351,20 @@ impl ControlHandleTrait for ControlHandle {
         Arc::clone(&self.finished)
     }
 
-    fn pause(&self) {
+    fn pause(&self) -> Result<(), StreamErr> {
+        if !self.stream_started.load(Relaxed) {
+            return Err(StreamErr::NotPlaying);
+        }
         self.paused.store(true, Release);
+        Ok(())
     }
 
-    fn resume(&self) {
+    fn resume(&self) -> Result<(), StreamErr> {
+        if !self.stream_started.load(Relaxed) {
+            return Err(StreamErr::NotPlaying);
+        }
         self.paused.store(false, Release);
+        Ok(())
     }
 
     fn is_paused(&self) -> bool {
@@ -362,14 +372,23 @@ impl ControlHandleTrait for ControlHandle {
     }
 
     fn stop(&self) -> Result<(), StreamErr> {
+        if !self.stream_started.load(Relaxed) {
+            return Err(StreamErr::NotPlaying);
+        }
         self.send(ControlCommand::Stop)
     }
 
     fn seek(&self, time: f64) -> Result<(), StreamErr> {
+        if !self.stream_started.load(Relaxed) {
+            return Err(StreamErr::NotPlaying);
+        }
         self.send(ControlCommand::Seek(time))
     }
 
     fn rewind(&self) -> Result<(), StreamErr> {
+        if !self.stream_started.load(Relaxed) {
+            return Err(StreamErr::NotPlaying);
+        }
         self.send(ControlCommand::Rewind)
     }
 
@@ -377,11 +396,17 @@ impl ControlHandleTrait for ControlHandle {
         &self,
         function: Arc<dyn Fn(usize) -> f32 + Send + Sync>,
     ) -> Result<(), StreamErr> {
+        if !self.stream_started.load(Relaxed) {
+            return Err(StreamErr::NotPlaying);
+        }
         // Arc instead of Box since we can reuse the function between child streams
         self.send(ControlCommand::AddGainFunction(function))
     }
 
     fn remove_gain_function(&self) -> Result<(), StreamErr> {
+        if !self.stream_started.load(Relaxed) {
+            return Err(StreamErr::NotPlaying);
+        }
         self.send(ControlCommand::RemoveGainFunction)
     }
 
