@@ -244,6 +244,7 @@ impl Streamer for SingleStreamer {
         let cmd_rx = self.command_rx.take();
 
         let finished = self.control.finished_flag();
+        let stopped = self.control.stopped_flag();
         let paused = self.control.paused_flag();
         let duration = self.control.get_duration();
 
@@ -268,12 +269,12 @@ impl Streamer for SingleStreamer {
             let mut seek_pending = false;
 
             loop {
-                if finished.load(Acquire) {
+                if finished.load(Acquire) || stopped.load(Acquire) {
                     return Ok(());
                 }
                 while paused.load(Acquire) {
                     thread::sleep(std::time::Duration::from_millis(10));
-                    if finished.load(Acquire) {
+                    if finished.load(Acquire) || stopped.load(Acquire) {
                         return Ok(());
                     }
                 }

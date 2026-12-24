@@ -310,6 +310,10 @@ impl ControlHandleTrait for MixerHandle {
         self.control.finished_flag()
     }
 
+    fn stopped_flag(&self) -> Arc<AtomicBool> {
+        self.control.stopped_flag()
+    }
+
     fn pause(&self) -> Result<(), StreamErr> {
         self.control.pause()
     }
@@ -684,6 +688,7 @@ impl Streamer for Mixer {
                     recv(control_rx) -> command => {
                         if let Ok(cmd) = command {
                             if apply_to_children(cmd, &children_control, &stopped) {
+                                // only stop command returns true
                                 break;
                             }
                         }

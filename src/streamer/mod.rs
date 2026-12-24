@@ -285,6 +285,7 @@ pub trait ControlHandleTrait {
     /// The shared pause flag, honored by the owning streamer's play loop.
     fn paused_flag(&self) -> Arc<AtomicBool>;
     fn finished_flag(&self) -> Arc<AtomicBool>;
+    fn stopped_flag(&self)-> Arc<AtomicBool>;
     fn pause(&self) -> Result<(), StreamErr>;
     fn resume(&self) -> Result<(), StreamErr>;
     fn is_paused(&self) -> bool;
@@ -303,6 +304,7 @@ pub trait ControlHandleTrait {
 pub struct ControlHandle {
     paused: Arc<AtomicBool>,
     finished: Arc<AtomicBool>, // blocking command sending if the holding streamer is finished
+    stopped: Arc<AtomicBool>, // sending stop command may not clear all the resources in edge cases, this will stop child synchronously
     command_tx: Sender<ControlCommand>,
     duration: Arc<Mutex<Option<f64>>>, //can be changed dynamically (like in mixer and playlist)
     stream_started: Arc<AtomicBool>,
@@ -320,6 +322,7 @@ impl ControlHandle {
             ControlHandle {
                 paused: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
+                stopped: Arc::new(AtomicBool::new(false)),
                 command_tx,
                 duration: Arc::new(Mutex::new(initial_duration)),
                 stream_started,
@@ -351,6 +354,10 @@ impl ControlHandleTrait for ControlHandle {
         Arc::clone(&self.finished)
     }
 
+    fn stopped_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopped)
+    }
+
     fn pause(&self) -> Result<(), StreamErr> {
         if !self.stream_started.load(Relaxed) {
             return Err(StreamErr::NotPlaying);
@@ -372,6 +379,7 @@ impl ControlHandleTrait for ControlHandle {
     }
 
     fn stop(&self) -> Result<(), StreamErr> {
+        self.stopped.store(true,Relaxed);
         if !self.stream_started.load(Relaxed) {
             return Err(StreamErr::NotPlaying);
         }
