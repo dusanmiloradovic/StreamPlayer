@@ -10,7 +10,7 @@ audioadapter-buffers = "2.0.0"
 ringbuf = "0.4.8"
 symphonia = { version = "0.5.5", default-features = false }
 crossbeam-channel = "0.5.15"
-async-broadcast = "0.7.2"
+arc-swap = "1.9.5"
 
 [features]
 # Default preserves the previous `features = ["all"]` behavior.
