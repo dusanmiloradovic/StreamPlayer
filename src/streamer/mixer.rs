@@ -6,7 +6,7 @@ use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -360,7 +360,7 @@ impl MixerHandleTrait for MixerHandle {
         let shared = self.shared.lock().unwrap();
         if shared.playing.load(Relaxed) {
             if let Some(cmd_tx) = &shared.command_tx {
-                let respawned_streamer = streamer.get_copy().unwrap();
+                let respawned_streamer = streamer.get_copy()?;
                 cmd_tx
                     .send(MixerCommand::AddChild(respawned_streamer, weight, true))
                     .unwrap_or(());
@@ -369,7 +369,15 @@ impl MixerHandleTrait for MixerHandle {
                 Err(StreamErr::UnknownError)
             }
         } else {
-            // TODO add the streamer to the vector
+            // if it is not yet playing, position is 0
+            let mut st_el = shared.streamer_elements.lock().unwrap();
+            let streamer_el = MixerStreamerElement {
+                streamer,
+                pos: Duration::new(0, 0),
+                rel_pos: Duration::new(0, 0),
+                ix: st_el.len(),
+            };
+            st_el.push(streamer_el);
             Ok(())
         }
     }
@@ -384,17 +392,39 @@ impl MixerHandleTrait for MixerHandle {
         //the question is should that be scheduled in "mixer media time" or "player absolute time"
         //for the time being let it be mixer time(media time)
         let shared = self.shared.lock().unwrap();
-        if let Some(cmd_tx) = &shared.command_tx {
-            cmd_tx
-                .send(MixerCommand::ScheduleAddChild(streamer, weight, when))
-                .unwrap_or(());
+        if shared.playing.load(Relaxed) {
+            if let Some(cmd_tx) = &shared.command_tx {
+                cmd_tx
+                    .send(MixerCommand::ScheduleAddChild(streamer, weight, when))
+                    .unwrap_or(());
+                Ok(())
+            } else {
+                Err(StreamErr::UnknownError)
+            }
+        } else {
+            let mut st_el = shared.streamer_elements.lock().unwrap();
+            let streamer_el = MixerStreamerElement {
+                streamer,
+                pos: when,
+                rel_pos: Duration::new(0, 0),
+                ix: st_el.len(),
+            };
+            st_el.push(streamer_el);
+            Ok(())
         }
     }
 
     fn stop_channel(&self, ch_no: usize) -> Result<(), StreamErr> {
         let shared = self.shared.lock().unwrap();
-        if let Some(tx) = &shared.command_tx {
-            tx.send(MixerCommand::Stop(ch_no)).unwrap_or(());
+        if shared.playing.load(Relaxed) {
+            if let Some(tx) = &shared.command_tx {
+                tx.send(MixerCommand::Stop(ch_no)).unwrap_or(());
+                Ok(())
+            } else {
+                Err(StreamErr::UnknownError)
+            }
+        } else {
+            Err(StreamErr::AlreadyPlaying)
         }
     }
 }
@@ -406,10 +436,11 @@ impl MixerHandle {
         weight: u32,
         auto_seek: bool,
     ) {
+        // TODO do we still need this??
         // this is for now only for playlist. When the seek command in playlist discovers it should seek
         // outside the bounds of current streamer (that are live in mixer)
         // instead of stopping and re-creating the mixer again, it will just add a new streamer and stop the existing ones
-        self.add(streamer, weight, auto_seek);
+        self.add(streamer, weight, auto_seek).expect("TODO: panic message");
         let shared = self.shared.lock().unwrap();
         if let Some(tx) = &shared.command_tx {
             tx.send(MixerCommand::StopAllButLast).unwrap_or(());
@@ -468,7 +499,7 @@ impl Streamer for Mixer {
         // the rest that are not to be played yet, schedule
         // TODO in case it wasn't yet started, there is nothing to be done
         // but if rewind, for this we need to stop all the receiving, stop the child streamers
-        // and start from the scratch, with the offset to rewind each child 
+        // and start from the scratch, with the offset to rewind each child
         {
             for (sref, w) in streamer_elements
                 .lock()
@@ -592,7 +623,7 @@ impl Streamer for Mixer {
                                 }
                             }
                             MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
-                                let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Ordering::Relaxed),false);
+                                let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Relaxed),false);
                                  let mut shared = shared_clone.lock().unwrap();
                                  let mut st_el = shared.streamer_elements.lock().unwrap();
                                  let streamer_el= MixerStreamerElement{
