@@ -252,53 +252,49 @@ impl Mixer {
     pub fn handle(&self) -> MixerHandle {
         self.handle.clone()
     }
+}
 
-    /// Appends a channel before playback starts, as an incremental alternative to
-    /// passing everything to `new`. Once `play` has been called the mixer is owned
-    /// by the player and unreachable as `&mut self`; use `MixerHandle::add` instead.
+fn play_child(
+    sync_sender: Sender<usize>,
+    indices: &mut Vec<Arc<AtomicUsize>>,
+    shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
+    finished_flags: &mut Vec<Arc<AtomicBool>>,
+    weights: &mut Vec<Arc<AtomicU32>>,
+    children_controls: &mut Vec<ControlHandle>,
+    sref: &MixerStreamerElement,
+    w: &Arc<AtomicU32>,
+    player_status_clone: PlayerStatus,
+) {
+    let mut s = sref.streamer.get_copy().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
+    let index = Arc::new(AtomicUsize::new(0));
+    let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
 
-    fn play_child(
-        sync_sender: Sender<usize>,
-        indices: &mut Vec<Arc<AtomicUsize>>,
-        shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
-        finished_flags: &mut Vec<Arc<AtomicBool>>,
-        weights: &mut Vec<Arc<AtomicU32>>,
-        children_controls: &mut Vec<ControlHandle>,
-        sref: &MixerStreamerElement,
-        w: &Arc<AtomicU32>,
-        player_status_clone: PlayerStatus,
-    ) {
-        let mut s = sref.streamer.get_copy().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
-        let index = Arc::new(AtomicUsize::new(0));
-        let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
+    let finished = s.control_handle().finished;
+    let control = s.control_handle();
 
-        let finished = s.control_handle().finished;
-        let control = s.control_handle();
+    let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
+    s.play(player_status_clone, inner_sender);
 
-        let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
-        s.play(player_status_clone, inner_sender);
+    let ix = Arc::clone(&index);
+    let sb = Arc::clone(&shared_buf);
+    let ff = Arc::clone(&finished);
+    let ss = sync_sender.clone();
+    let j = indices.len();
+    thread::spawn(move || {
+        while let Ok(samples) = inner_receiver.recv()
+            && !ff.load(Acquire)
+        {
+            sb.lock().unwrap().extend(samples.iter().copied());
+            ix.fetch_add(samples.len(), AcqRel);
+            ss.send(j).unwrap_or(());
+        } // should I mark the stream as stopped?
+    });
 
-        let ix = Arc::clone(&index);
-        let sb = Arc::clone(&shared_buf);
-        let ff = Arc::clone(&finished);
-        let ss = sync_sender.clone();
-        let j = indices.len();
-        thread::spawn(move || {
-            while let Ok(samples) = inner_receiver.recv()
-                && !ff.load(Acquire)
-            {
-                sb.lock().unwrap().extend(samples.iter().copied());
-                ix.fetch_add(samples.len(), AcqRel);
-                ss.send(j).unwrap_or(());
-            } // should I mark the stream as stopped?
-        });
-
-        indices.push(index);
-        shared_bufs.push(Some(shared_buf));
-        finished_flags.push(finished);
-        weights.push(Arc::clone(w));
-        children_controls.push(control);
-    }
+    indices.push(index);
+    shared_bufs.push(Some(shared_buf));
+    finished_flags.push(finished);
+    weights.push(Arc::clone(w));
+    children_controls.push(control);
 }
 
 impl ControlHandleTrait for MixerHandle {
@@ -513,7 +509,7 @@ impl Streamer for Mixer {
             {
                 let player_status_clone = player_status.clone();
 
-                Self::play_child(
+                play_child(
                     sync_sender.clone(),
                     &mut indices,
                     &mut shared_bufs,
@@ -636,7 +632,7 @@ impl Streamer for Mixer {
                                         rel_pos: Duration::new(0,0),
                                         ix: st_el.len(),
                                     };
-                                 Self::play_child(
+                                 play_child(
                                     sync_sender.clone(),
                                     &mut indices,
                                     &mut shared_bufs,
