@@ -38,6 +38,7 @@ pub enum StreamErr {
     SeekError,
     StreamerFinished,
     SeekNotSupported,
+    InvalidIndex,
 }
 
 pub struct StreamerCallbackShared {

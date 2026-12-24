@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 enum MixerCommand {
     // stop the nth channel
     Stop(usize),
-    StopAllButLast, //internal command
+    StopAllButLast, //internal command, see is it required
     SeekChild(usize, f64),
     RewindChild(usize),
     Pause(usize), // I need this even though it can be paused without a command to store the commands in case of rewind(so they need to be replayed)
@@ -23,6 +23,86 @@ enum MixerCommand {
     //I maybe just unpause if its rewinded, and thats it.
     AddChild(Box<dyn Streamer>, u32, bool), // should we add to the list or not, if we schedule, we add to the list beforehand
     ScheduleAddChild(Box<dyn Streamer>, u32, Duration),
+    SetWeight(usize, u32), // since the mixer thread is high priority, we can't have mutex there, we need to set weight in the command thread
+}
+
+fn play_child(
+    sync_sender: Sender<usize>,
+    indices: &mut Vec<Arc<AtomicUsize>>,
+    shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
+    finished_flags: &mut Vec<Arc<AtomicBool>>,
+    weights: &mut Vec<Arc<AtomicU32>>,
+    children_controls: &mut Vec<ControlHandle>,
+    sref: &MixerStreamerElement,
+    w: &Arc<AtomicU32>,
+    player_status: PlayerStatus,
+) {
+    let mut s = sref.streamer.get_copy().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
+    let index = Arc::new(AtomicUsize::new(0));
+    let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
+
+    let finished = s.control_handle().finished;
+    let control = s.control_handle();
+
+    let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
+    s.play(player_status, inner_sender);
+
+    let ix = Arc::clone(&index);
+    let sb = Arc::clone(&shared_buf);
+    let ff = Arc::clone(&finished);
+    let ss = sync_sender.clone();
+    let j = indices.len();
+    thread::spawn(move || {
+        while let Ok(samples) = inner_receiver.recv()
+            && !ff.load(Acquire)
+        {
+            sb.lock().unwrap().extend(samples.iter().copied());
+            ix.fetch_add(samples.len(), AcqRel);
+            ss.send(j).unwrap_or(());
+        } // should I mark the stream as stopped?
+    });
+
+    indices.push(index);
+    shared_bufs.push(Some(shared_buf));
+    finished_flags.push(finished);
+    weights.push(Arc::clone(w));
+    children_controls.push(control);
+}
+
+fn play_children(
+    sync_sender: Sender<usize>,
+    indices: &mut Vec<Arc<AtomicUsize>>,
+    shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
+    finished_flags: &mut Vec<Arc<AtomicBool>>,
+    weights: &mut Vec<Arc<AtomicU32>>,
+    children_control: &mut Vec<ControlHandle>,
+    player_status: PlayerStatus,
+    start_media_time: Duration,
+    // This is the key, when doing initial play, this is 0, it starts from the beginning (of media time)
+    // when doing rewind and seek, we get this time, and only play streams that start after that time and
+    // don't end before it
+    // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
+    streamer_elements: &[MixerStreamerElement],
+    streamer_elements_weights: &[AtomicU32], // weights is just the shared vector, when its called here it should be empty
+                                             // and the like also are in init state (indices, shared_bufs, finished_flags, childrend_controls...)
+) {
+    for (sref, w) in streamer_elements
+        .iter()
+        .zip(streamer_elements_weights.iter())
+    {
+        // for now this is how it was before, we need to filter and seek
+        play_child(
+            sync_sender.clone(),
+            indices,
+            shared_bufs,
+            finished_flags,
+            weights,
+            children_control,
+            sref,
+            w,
+            player_status.clone(),
+        );
+    }
 }
 
 fn apply_to_children(
@@ -145,6 +225,7 @@ pub trait MixerHandleTrait: ControlHandleTrait {
         when: Duration,
     ) -> Result<(), StreamErr>;
     fn stop_channel(&self, ch_no: usize) -> Result<(), StreamErr>;
+    fn set_weight(&self, ix: usize, weight: u32) -> Result<(), StreamErr>;
 }
 
 //this should keep all the required streamer elements
@@ -252,49 +333,6 @@ impl Mixer {
     pub fn handle(&self) -> MixerHandle {
         self.handle.clone()
     }
-}
-
-fn play_child(
-    sync_sender: Sender<usize>,
-    indices: &mut Vec<Arc<AtomicUsize>>,
-    shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
-    finished_flags: &mut Vec<Arc<AtomicBool>>,
-    weights: &mut Vec<Arc<AtomicU32>>,
-    children_controls: &mut Vec<ControlHandle>,
-    sref: &MixerStreamerElement,
-    w: &Arc<AtomicU32>,
-    player_status_clone: PlayerStatus,
-) {
-    let mut s = sref.streamer.get_copy().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
-    let index = Arc::new(AtomicUsize::new(0));
-    let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
-
-    let finished = s.control_handle().finished;
-    let control = s.control_handle();
-
-    let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
-    s.play(player_status_clone, inner_sender);
-
-    let ix = Arc::clone(&index);
-    let sb = Arc::clone(&shared_buf);
-    let ff = Arc::clone(&finished);
-    let ss = sync_sender.clone();
-    let j = indices.len();
-    thread::spawn(move || {
-        while let Ok(samples) = inner_receiver.recv()
-            && !ff.load(Acquire)
-        {
-            sb.lock().unwrap().extend(samples.iter().copied());
-            ix.fetch_add(samples.len(), AcqRel);
-            ss.send(j).unwrap_or(());
-        } // should I mark the stream as stopped?
-    });
-
-    indices.push(index);
-    shared_bufs.push(Some(shared_buf));
-    finished_flags.push(finished);
-    weights.push(Arc::clone(w));
-    children_controls.push(control);
 }
 
 impl ControlHandleTrait for MixerHandle {
@@ -427,6 +465,16 @@ impl MixerHandleTrait for MixerHandle {
             Err(StreamErr::AlreadyPlaying)
         }
     }
+
+    fn set_weight(&self, ix: usize, weight: u32) -> Result<(), StreamErr> {
+        let shared = self.shared.lock().unwrap();
+        if let (Some(el)) = shared.weights.lock().unwrap().get(ix) {
+            el.store(weight, Relaxed);
+            Ok(())
+        } else {
+            Err(StreamErr::InvalidIndex)
+        }
+    }
 }
 
 impl MixerHandle {
@@ -440,7 +488,8 @@ impl MixerHandle {
         // this is for now only for playlist. When the seek command in playlist discovers it should seek
         // outside the bounds of current streamer (that are live in mixer)
         // instead of stopping and re-creating the mixer again, it will just add a new streamer and stop the existing ones
-        self.add(streamer, weight, auto_seek).expect("TODO: panic message");
+        self.add(streamer, weight, auto_seek)
+            .expect("TODO: panic message");
         let shared = self.shared.lock().unwrap();
         if let Some(tx) = &shared.command_tx {
             tx.send(MixerCommand::StopAllButLast).unwrap_or(());
