@@ -20,7 +20,7 @@ enum MixerCommand {
     // stop the nth channel
     Stop(usize),
     StopAllButLast, //internal command, see is it required
-    SeekChild(usize, 4),
+    SeekChild(usize, Duration),
     RewindChild(usize),
     Pause(usize), // I need this even though it can be paused without a command to store the commands in case of rewind(so they need to be replayed)
     //TODO think about pausing, the issue is if its rewinded, and we pause, the question is what next
@@ -29,7 +29,6 @@ enum MixerCommand {
     ScheduleAddChild(Box<dyn Streamer>, u32, Duration),
     SetWeight(usize, u32), // since the mixer thread is high priority, we can't have mutex there, we need to set weight in the command thread
 }
-
 
 fn play_children(
     sync_sender: Sender<usize>,
@@ -46,7 +45,7 @@ fn play_children(
     // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
     streamer_elements: &[MixerStreamerElement],
     streamer_elements_weights: &[AtomicU32], // weights is just the shared vector, when its called here it should be empty
-    // and the like also are in init state (indices, shared_bufs, finished_flags, childrend_controls...)
+                                             // and the like also are in init state (indices, shared_bufs, finished_flags, childrend_controls...)
 ) {
     for (sref, w) in streamer_elements
         .iter()
@@ -201,8 +200,8 @@ struct MixerStreamerElement {
     pos: Duration,
     rel_pos: Duration,
     ix: usize, // still not sure if this is needed. The point is that we want to reuse the arrays
-    // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
-    // and the same slot reused.
+               // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
+               // and the same slot reused.
 }
 
 impl MixerStreamerElement {
@@ -219,7 +218,7 @@ impl MixerStreamerElement {
 }
 
 fn get_duration_from_children<'a>(
-    streamers: impl Iterator<Item=&'a dyn Streamer>,
+    streamers: impl Iterator<Item = &'a dyn Streamer>,
 ) -> Option<f64> {
     let mut max: Option<f64> = None;
     for s in streamers {
@@ -430,7 +429,7 @@ impl MixerHandleTrait for MixerHandle {
 
     fn set_weight(&self, ix: usize, weight: u32) -> Result<(), StreamErr> {
         let shared = self.shared.lock().unwrap();
-        if let (Some(el)) = shared.weights.lock().unwrap().get(ix) {
+        if let Some(el) = shared.weights.lock().unwrap().get(ix) {
             el.store(weight, Relaxed);
             Ok(())
         } else {
@@ -484,14 +483,6 @@ impl Streamer for Mixer {
             &shared.streamer_elements
         };
         shared.playing.store(true, Relaxed);
-
-        // These Vecs are owned exclusively by the mixing thread. The Add command
-        // arm appends to them directly — no locking required.
-        let mut indices: Vec<Arc<AtomicUsize>> = Vec::new();
-        let mut shared_bufs: Vec<Option<Arc<Mutex<VecDeque<f32>>>>> = Vec::new(); // Option is for memory reclaim when streamer is finished
-        let mut finished_flags: Vec<Arc<AtomicBool>> = Vec::new();
-        let mut weights: Vec<Arc<AtomicU32>> = Vec::new();
-        let mut children_control: Vec<ControlHandle> = Vec::new();
 
         let (new_child_tx, new_child_rx) = crossbeam_channel::bounded::<ChildChannel>(8);
 
@@ -557,7 +548,9 @@ impl Streamer for Mixer {
                 // draining `sync_receiver`, so backpressure propagates to the
                 // children (their bounded inner channels fill and they block) —
                 // no unbounded buffering. Transport control stays responsive.
-                while let Ok(c) = new_child_rx.try_recv() { children.push(c); }
+                while let Ok(c) = new_child_rx.try_recv() {
+                    children.push(c);
+                }
                 while paused.load(Acquire) {
                     if let Ok(cmd) = control_rx.try_recv() {
                         if apply_to_children(cmd, &children_control, &stopped) {
@@ -574,43 +567,36 @@ impl Streamer for Mixer {
                         }
 
                         let mut min_index = usize::MAX;
-                        if let Some (ix) = children.iter().map(|c|c.index.load(Relaxed)).min(){
+                        if let Some (ix) = children.iter().filter(|c|!c.finished.load(Relaxed)).map(|c|c.index.load(Relaxed)).min(){
                            min_index = ix as usize;
                         }
+                        let v_size = min_index.saturating_sub(prev_index);
+                        if v_size > 0 {
                         let mut processing_slices:Vec<Vec<f32>>=Vec::new();
+                        let mut total_weight = 0;
+                        let mut weights: Vec<u32> = Vec::new();
                         for c in &mut children {
-                            let n = c.consumer.occupied_len().min(min_index);
+                            if c.finished.load(Relaxed) {
+                                continue;
+                            }
+                            let n = c.consumer.occupied_len().min(v_size);
                             let mut tmp = vec![0f32;n];
                             c.consumer.pop_slice(&mut tmp[..n]);
                             processing_slices.push(tmp);
+                            total_weight += c.weight.load(Relaxed);
+                            weights.push(c.weight.load(Relaxed));
                         }
 
-                        let len = indices.len();
-                        let mut min_index = usize::MAX;
-                        for j in 0..len {
-                            if finished_flags[j].load(Acquire) {
-                                if shared_bufs[j].is_some(){
-                                    shared_bufs[j].take(); //reclaim memory
-                                }
-                                continue;
-                            }
-                            min_index = min_index.min(indices[j].load(Acquire));
-                        }
-
+                        // TODO this means we have to have some initial channels to play
                         if min_index == usize::MAX {
                             break; // all channels finished
                         }
 
-                        let v_size = min_index.saturating_sub(prev_index);
-                        if v_size > 0 {
+
+
                             prev_index = min_index;
                             play_position.store(prev_index, Relaxed);
 
-                            let total_weight: u32 = weights.iter()
-                                .enumerate()
-                                .filter(|(j, _)| !finished_flags[*j].load(Relaxed))
-                                .map(|(_, w)| w.load(Relaxed))
-                                .sum();
                             let koef = if !normalize_gain {
                                 1.0
                             } else if total_weight > 0 {
@@ -620,17 +606,13 @@ impl Streamer for Mixer {
                             };
 
                             let mut output_data = vec![0.0f32; v_size];
-                            for (j, slot) in shared_bufs.iter().enumerate(){
-                                if finished_flags[j].load(Relaxed) {
-                                    continue;
-                                }
-                                let Some(buf) = slot else { continue };
-                                let mut buf = buf.lock().unwrap();
+                            for j in 0..processing_slices.len(){
+                                let mut buf = processing_slices[j];
                                 let available = buf.len().min(v_size);
                                 if available == 0 {
                                     continue;
                                 }
-                                let weight = weights[j].load(Relaxed) as f32;
+                                let weight = weights[j] as f32;
                                 for (out, s) in output_data.iter_mut().zip(buf.drain(..available)) {
                                     *out += s * weight * koef;
                                 }
