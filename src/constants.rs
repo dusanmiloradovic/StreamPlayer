@@ -1,0 +1,1 @@
+pub const TARGET_LATENCY_SECS: f32 = 1f32;

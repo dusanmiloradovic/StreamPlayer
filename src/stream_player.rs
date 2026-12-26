@@ -1,6 +1,7 @@
 use crate::streamer::Callback::CbOnSample;
 use crate::streamer::{Callback, DeviceOutputInfo, callback_shared};
 use crate::streamer::{StreamErr, Streamer};
+use crate::constants::TARGET_LATENCY_SECS;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{StreamError, SupportedStreamConfig, default_host};
 use ringbuf::{HeapRb, traits::*};
@@ -112,7 +113,7 @@ impl StreamPlayerImpl {
     pub fn start(&mut self) -> Result<thread::JoinHandle<()>, StreamErr> {
         let (sender, receiver) = mpsc::sync_channel::<Vec<f32>>(8);
 
-        let target_latency_secs = 1f32;
+        let target_latency_secs = TARGET_LATENCY_SECS;
         let raw_size = (self.device_output_info.sample_rate as f32
             * self.device_output_info.channels as f32
             * target_latency_secs) as usize;

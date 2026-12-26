@@ -31,3 +31,10 @@ pub fn f_fadein_linear(x: usize, cutoff_samples: usize) -> f32 {
     }
     1.0
 }
+
+pub fn try_it_out() {
+    let mut v = vec![1, 2, 3];
+    for s in v.iter_mut() {
+        *s = *s + 1;
+    }
+}

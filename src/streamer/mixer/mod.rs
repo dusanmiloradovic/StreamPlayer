@@ -1,14 +1,18 @@
+pub(crate) mod child_channel;
+
 use crate::stream_player::PlayerStatus;
+use crate::streamer::mixer::child_channel::ChildChannel;
 use crate::streamer::{
     ControlCommand, ControlHandle, ControlHandleTrait, NO_SEEK, StreamErr, Streamer, add_callback,
 };
 use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
+use ringbuf::traits::{Consumer, Observer};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
 
@@ -16,7 +20,7 @@ enum MixerCommand {
     // stop the nth channel
     Stop(usize),
     StopAllButLast, //internal command, see is it required
-    SeekChild(usize, f64),
+    SeekChild(usize, 4),
     RewindChild(usize),
     Pause(usize), // I need this even though it can be paused without a command to store the commands in case of rewind(so they need to be replayed)
     //TODO think about pausing, the issue is if its rewinded, and we pause, the question is what next
@@ -26,48 +30,6 @@ enum MixerCommand {
     SetWeight(usize, u32), // since the mixer thread is high priority, we can't have mutex there, we need to set weight in the command thread
 }
 
-fn play_child(
-    sync_sender: Sender<usize>,
-    indices: &mut Vec<Arc<AtomicUsize>>,
-    shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
-    finished_flags: &mut Vec<Arc<AtomicBool>>,
-    weights: &mut Vec<Arc<AtomicU32>>,
-    children_controls: &mut Vec<ControlHandle>,
-    sref: &MixerStreamerElement,
-    w: &Arc<AtomicU32>,
-    player_status: PlayerStatus,
-) {
-    let mut s = sref.streamer.get_copy().unwrap(); // TODO check respawning, and see if it can return Box in all the cases (since it will store just static data)
-    let index = Arc::new(AtomicUsize::new(0));
-    let shared_buf = Arc::new(Mutex::new(VecDeque::new()));
-
-    let finished = s.control_handle().finished;
-    let control = s.control_handle();
-
-    let (inner_sender, inner_receiver) = mpsc::sync_channel::<Vec<f32>>(8);
-    s.play(player_status, inner_sender);
-
-    let ix = Arc::clone(&index);
-    let sb = Arc::clone(&shared_buf);
-    let ff = Arc::clone(&finished);
-    let ss = sync_sender.clone();
-    let j = indices.len();
-    thread::spawn(move || {
-        while let Ok(samples) = inner_receiver.recv()
-            && !ff.load(Acquire)
-        {
-            sb.lock().unwrap().extend(samples.iter().copied());
-            ix.fetch_add(samples.len(), AcqRel);
-            ss.send(j).unwrap_or(());
-        } // should I mark the stream as stopped?
-    });
-
-    indices.push(index);
-    shared_bufs.push(Some(shared_buf));
-    finished_flags.push(finished);
-    weights.push(Arc::clone(w));
-    children_controls.push(control);
-}
 
 fn play_children(
     sync_sender: Sender<usize>,
@@ -84,7 +46,7 @@ fn play_children(
     // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
     streamer_elements: &[MixerStreamerElement],
     streamer_elements_weights: &[AtomicU32], // weights is just the shared vector, when its called here it should be empty
-                                             // and the like also are in init state (indices, shared_bufs, finished_flags, childrend_controls...)
+    // and the like also are in init state (indices, shared_bufs, finished_flags, childrend_controls...)
 ) {
     for (sref, w) in streamer_elements
         .iter()
@@ -239,8 +201,8 @@ struct MixerStreamerElement {
     pos: Duration,
     rel_pos: Duration,
     ix: usize, // still not sure if this is needed. The point is that we want to reuse the arrays
-               // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
-               // and the same slot reused.
+    // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
+    // and the same slot reused.
 }
 
 impl MixerStreamerElement {
@@ -257,7 +219,7 @@ impl MixerStreamerElement {
 }
 
 fn get_duration_from_children<'a>(
-    streamers: impl Iterator<Item = &'a dyn Streamer>,
+    streamers: impl Iterator<Item=&'a dyn Streamer>,
 ) -> Option<f64> {
     let mut max: Option<f64> = None;
     for s in streamers {
@@ -531,6 +493,8 @@ impl Streamer for Mixer {
         let mut weights: Vec<Arc<AtomicU32>> = Vec::new();
         let mut children_control: Vec<ControlHandle> = Vec::new();
 
+        let (new_child_tx, new_child_rx) = crossbeam_channel::bounded::<ChildChannel>(8);
+
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         //probably this doesn't need to be atomic, and also, it should be negative or positive
@@ -586,12 +550,14 @@ impl Streamer for Mixer {
         thread::spawn(move || -> Result<(), StreamErr> {
             let control_rx = control_rx.ok_or(StreamErr::AlreadyPlaying)?;
             let mut prev_index = 0usize;
+            let mut children: Vec<ChildChannel> = Vec::with_capacity(32);
 
             'mix: loop {
                 // Honor pause by parking the mixing thread. While parked we stop
                 // draining `sync_receiver`, so backpressure propagates to the
                 // children (their bounded inner channels fill and they block) —
                 // no unbounded buffering. Transport control stays responsive.
+                while let Ok(c) = new_child_rx.try_recv() { children.push(c); }
                 while paused.load(Acquire) {
                     if let Ok(cmd) = control_rx.try_recv() {
                         if apply_to_children(cmd, &children_control, &stopped) {
@@ -605,6 +571,18 @@ impl Streamer for Mixer {
                     recv(sync_receiver) -> _ => {
                         if stopped.load(Acquire) {
                             break;
+                        }
+
+                        let mut min_index = usize::MAX;
+                        if let Some (ix) = children.iter().map(|c|c.index.load(Relaxed)).min(){
+                           min_index = ix as usize;
+                        }
+                        let mut processing_slices:Vec<Vec<f32>>=Vec::new();
+                        for c in &mut children {
+                            let n = c.consumer.occupied_len().min(min_index);
+                            let mut tmp = vec![0f32;n];
+                            c.consumer.pop_slice(&mut tmp[..n]);
+                            processing_slices.push(tmp);
                         }
 
                         let len = indices.len();
