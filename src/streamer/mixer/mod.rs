@@ -1,7 +1,7 @@
 pub(crate) mod child_channel;
 
 use crate::stream_player::PlayerStatus;
-use crate::streamer::mixer::child_channel::ChildChannel;
+use crate::streamer::mixer::child_channel::{ChildChannel, play_child};
 use crate::streamer::{
     ControlCommand, ControlHandle, ControlHandleTrait, NO_SEEK, StreamErr, Streamer, add_callback,
 };
@@ -488,6 +488,7 @@ impl Streamer for Mixer {
 
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+        let mut children: Vec<ChildChannel> = Vec::with_capacity(32); //will be moved to thread
         //probably this doesn't need to be atomic, and also, it should be negative or positive
         // so these are going to be mutexes
         // we need to schedule in absolute time.  Media offset sample will be modified of fwd/rewind
@@ -513,17 +514,15 @@ impl Streamer for Mixer {
             {
                 let player_status_clone = player_status.clone();
 
-                play_child(
+                let child_channel = play_child(
                     sync_sender.clone(),
-                    &mut indices,
-                    &mut shared_bufs,
-                    &mut finished_flags,
-                    &mut weights,
-                    &mut children_control,
                     sref,
                     w,
                     player_status_clone,
+                    0,
+                    children.len(),
                 );
+                children.push(child_channel);
             }
         }
 
@@ -541,7 +540,6 @@ impl Streamer for Mixer {
         thread::spawn(move || -> Result<(), StreamErr> {
             let control_rx = control_rx.ok_or(StreamErr::AlreadyPlaying)?;
             let mut prev_index = 0usize;
-            let mut children: Vec<ChildChannel> = Vec::with_capacity(32);
 
             'mix: loop {
                 // Honor pause by parking the mixing thread. While parked we stop
