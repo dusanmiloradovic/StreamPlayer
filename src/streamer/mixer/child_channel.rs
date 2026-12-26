@@ -2,15 +2,14 @@ use crate::constants::TARGET_LATENCY_SECS;
 use crate::stream_player::PlayerStatus;
 use crate::streamer::ControlHandle;
 use crate::streamer::mixer::MixerStreamerElement;
-use arc_swap::{ArcSwap, ArcSwapAny};
 use crossbeam_channel::Sender;
-use ringbuf::storage::Heap;
 use ringbuf::traits::{Producer, Split};
-use ringbuf::{CachingCons, HeapCons, HeapRb, SharedRb};
+use ringbuf::{HeapCons, HeapRb};
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 pub struct ChildChannel {
     pub consumer: HeapCons<f32>, // = CachingCons<Arc<HeapRb<f32>>>
@@ -65,3 +64,33 @@ pub fn play_child(
     }
 }
 
+pub fn play_children(
+    sync_sender: Sender<usize>,
+    player_status: PlayerStatus,
+    start_media_time: Duration,
+    // This is the key, when doing initial play, this is 0, it starts from the beginning (of media time)
+    // when doing rewind and seek, we get this time, and only play streams that start after that time and
+    // don't end before it
+    // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
+    streamer_elements: &[MixerStreamerElement],
+    streamer_elements_weights: &[AtomicU32],
+) -> Vec<ChildChannel> {
+    // TODO this is unfiltered version, finish the filtering
+    let mut ret = Vec::new();
+    for (sref, w) in streamer_elements
+        .iter()
+        .zip(streamer_elements_weights.iter())
+    {
+        // for now this is how it was before, we need to filter and seek
+        let child = play_child(
+            sync_sender.clone(),
+            sref,
+            &Arc::new(*w),
+            player_status.clone(),
+            0,
+            ret.len(),
+        );
+        ret.push(child);
+    }
+    ret
+}

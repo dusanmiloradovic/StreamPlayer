@@ -30,42 +30,6 @@ enum MixerCommand {
     SetWeight(usize, u32), // since the mixer thread is high priority, we can't have mutex there, we need to set weight in the command thread
 }
 
-fn play_children(
-    sync_sender: Sender<usize>,
-    indices: &mut Vec<Arc<AtomicUsize>>,
-    shared_bufs: &mut Vec<Option<Arc<Mutex<VecDeque<f32>>>>>,
-    finished_flags: &mut Vec<Arc<AtomicBool>>,
-    weights: &mut Vec<Arc<AtomicU32>>,
-    children_control: &mut Vec<ControlHandle>,
-    player_status: PlayerStatus,
-    start_media_time: Duration,
-    // This is the key, when doing initial play, this is 0, it starts from the beginning (of media time)
-    // when doing rewind and seek, we get this time, and only play streams that start after that time and
-    // don't end before it
-    // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
-    streamer_elements: &[MixerStreamerElement],
-    streamer_elements_weights: &[AtomicU32], // weights is just the shared vector, when its called here it should be empty
-                                             // and the like also are in init state (indices, shared_bufs, finished_flags, childrend_controls...)
-) {
-    for (sref, w) in streamer_elements
-        .iter()
-        .zip(streamer_elements_weights.iter())
-    {
-        // for now this is how it was before, we need to filter and seek
-        play_child(
-            sync_sender.clone(),
-            indices,
-            shared_bufs,
-            finished_flags,
-            weights,
-            children_control,
-            sref,
-            w,
-            player_status.clone(),
-        );
-    }
-}
-
 fn apply_to_children(
     cmd: ControlCommand,
     children: &[ControlHandle],
