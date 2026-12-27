@@ -3,7 +3,7 @@ use crate::stream_player::PlayerStatus;
 use crate::streamer::ControlHandle;
 use crate::streamer::mixer::MixerStreamerElement;
 use crossbeam_channel::Sender;
-use ringbuf::traits::{Producer, Split};
+use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
@@ -73,7 +73,7 @@ pub fn play_children(
     // don't end before it
     // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
     streamer_elements: &[MixerStreamerElement],
-    streamer_elements_weights: &[AtomicU32],
+    streamer_elements_weights: &[Arc<AtomicU32>],
 ) -> Vec<ChildChannel> {
     // TODO this is unfiltered version, finish the filtering
     let mut ret = Vec::new();
@@ -85,7 +85,7 @@ pub fn play_children(
         let child = play_child(
             sync_sender.clone(),
             sref,
-            &Arc::new(*w),
+            &Arc::clone(w),
             player_status.clone(),
             0,
             ret.len(),

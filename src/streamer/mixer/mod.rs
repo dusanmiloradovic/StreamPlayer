@@ -1,14 +1,14 @@
-pub(crate) mod child_channel;
+mod child_channel;
+mod mixer_thread;
 
 use crate::stream_player::PlayerStatus;
-use crate::streamer::mixer::child_channel::{ChildChannel, play_child};
+use crate::streamer::mixer::child_channel::{ChildChannel, play_child, play_children};
 use crate::streamer::{
     ControlCommand, ControlHandle, ControlHandleTrait, NO_SEEK, StreamErr, Streamer, add_callback,
 };
 use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
 use ringbuf::traits::{Consumer, Observer};
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::mpsc::SyncSender;
@@ -452,43 +452,14 @@ impl Streamer for Mixer {
 
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-        let mut children: Vec<ChildChannel> = Vec::with_capacity(32); //will be moved to thread
-        //probably this doesn't need to be atomic, and also, it should be negative or positive
-        // so these are going to be mutexes
-        // we need to schedule in absolute time.  Media offset sample will be modified of fwd/rewind
-        // TODO probably this needs to reset on pause/resume, but think one more time
 
-        // we need to measure positions against player elapsed samples, the callbacks will be in absoulute play time
-        // TODO: streamer elements chould have been added or scheduled before we even started the play
-        // play just the ready streamers, and schedule everything else
-        // TODO: more general, create a function that will taker an offset_time (that will be used in rewind)
-        // and then go through streamer elements, filter out the ones that already passed (media time + offset)
-        // will be greater then their start_time+duration, then select the ones that should be played after the rewind
-        // and forward to the position of streamers for child streamers
-        // the rest that are not to be played yet, schedule
-        // TODO in case it wasn't yet started, there is nothing to be done
-        // but if rewind, for this we need to stop all the receiving, stop the child streamers
-        // and start from the scratch, with the offset to rewind each child
-        {
-            for (sref, w) in streamer_elements
-                .lock()
-                .unwrap()
-                .iter()
-                .zip(self.weights.iter())
-            {
-                let player_status_clone = player_status.clone();
-
-                let child_channel = play_child(
-                    sync_sender.clone(),
-                    sref,
-                    w,
-                    player_status_clone,
-                    0,
-                    children.len(),
-                );
-                children.push(child_channel);
-            }
-        }
+        let mut children = play_children(
+            sync_sender.clone(),
+            player_status.clone(),
+            Duration::from_millis(0),
+            &streamer_elements.lock().unwrap(),
+            &self.weights,
+        );
 
         // let streamer_elements_mut = Arc::new(streamer_elements);
 
