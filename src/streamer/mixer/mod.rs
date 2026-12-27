@@ -1,5 +1,6 @@
 mod child_channel;
 mod mixer_thread;
+mod command_thread;
 
 use crate::stream_player::PlayerStatus;
 use crate::streamer::mixer::child_channel::{ChildChannel, play_child, play_children};
@@ -468,6 +469,8 @@ impl Streamer for Mixer {
             sender,
             Arc::clone(&play_position),
         );
+
+        //TODO mixer thread and command thread, store to some shared control, so it can be resumed
         thread::spawn(move || -> Result<(), StreamErr> {
             let control_rx = control_rx.ok_or(StreamErr::AlreadyPlaying)?;
 

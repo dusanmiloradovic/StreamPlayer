@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-pub struct ChildChannel {
+pub (crate) struct ChildChannel {
     pub consumer: HeapCons<f32>, // = CachingCons<Arc<HeapRb<f32>>>
     pub weight: Arc<AtomicU32>,
     pub index: Arc<AtomicU64>,

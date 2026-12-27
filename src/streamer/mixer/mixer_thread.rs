@@ -34,6 +34,7 @@ pub fn start_mixer_thread(
             }
             while paused.load(Acquire) {
                 thread::sleep(std::time::Duration::from_millis(10));
+                //TODO use thread::park or Condvar here
             }
             if let Ok(_) = sync_receiver.recv() {
                 let mut min_index = usize::MAX;
