@@ -3,7 +3,7 @@ use crate::stream_player::PlayerStatus;
 use crate::streamer::ControlHandle;
 use crate::streamer::mixer::MixerStreamerElement;
 use crossbeam_channel::Sender;
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
@@ -16,7 +16,6 @@ pub struct ChildChannel {
     pub weight: Arc<AtomicU32>,
     pub index: Arc<AtomicU64>,
     pub finished: Arc<AtomicBool>,
-    pub control: ControlHandle,
 }
 
 pub fn play_child(
@@ -26,7 +25,7 @@ pub fn play_child(
     player_status: PlayerStatus,
     start_ix: u64,
     slot: usize,
-) -> ChildChannel {
+) -> (ChildChannel, ControlHandle) {
     let mut s = sref.streamer.get_copy().unwrap();
     let index = Arc::new(AtomicU64::new(start_ix));
     //if we add the new stream in the middle of mixer play, we start from minimum received
@@ -55,13 +54,15 @@ pub fn play_child(
             ss.send(slot).unwrap_or(());
         } // should I mark the stream as stopped?
     });
-    ChildChannel {
-        consumer,
-        weight: Arc::clone(w),
-        index,
-        finished,
+    (
+        ChildChannel {
+            consumer,
+            weight: Arc::clone(w),
+            index,
+            finished,
+        },
         control,
-    }
+    )
 }
 
 pub fn play_children(
@@ -74,15 +75,16 @@ pub fn play_children(
     // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
     streamer_elements: &[MixerStreamerElement],
     streamer_elements_weights: &[Arc<AtomicU32>],
-) -> Vec<ChildChannel> {
+) -> (Vec<ChildChannel>, Vec<ControlHandle>) {
     // TODO this is unfiltered version, finish the filtering
     let mut ret = Vec::new();
+    let mut controls = Vec::new();
     for (sref, w) in streamer_elements
         .iter()
         .zip(streamer_elements_weights.iter())
     {
         // for now this is how it was before, we need to filter and seek
-        let child = play_child(
+        let (child, control) = play_child(
             sync_sender.clone(),
             sref,
             &Arc::clone(w),
@@ -91,6 +93,7 @@ pub fn play_children(
             ret.len(),
         );
         ret.push(child);
+        controls.push(control);
     }
-    ret
+    (ret, controls)
 }

@@ -9,6 +9,10 @@ use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::thread::JoinHandle;
 
+//TODO if one of the children receivers stalls, it blocks the entire processing thread
+// (since it gets the minimum processed index)
+// introduce the timer in the thread that will advance to the next minimum received
+// and for stalled channels we will assume the 0s are received
 pub fn start_mixer_thread(
     mut children: Vec<ChildChannel>,
     sync_receiver: Receiver<usize>,

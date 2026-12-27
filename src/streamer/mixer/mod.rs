@@ -3,12 +3,12 @@ mod mixer_thread;
 
 use crate::stream_player::PlayerStatus;
 use crate::streamer::mixer::child_channel::{ChildChannel, play_child, play_children};
+use crate::streamer::mixer::mixer_thread::start_mixer_thread;
 use crate::streamer::{
     ControlCommand, ControlHandle, ControlHandleTrait, NO_SEEK, StreamErr, Streamer, add_callback,
 };
 use core::time::Duration;
 use crossbeam_channel::{Sender, bounded, select};
-use ringbuf::traits::{Consumer, Observer};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::mpsc::SyncSender;
@@ -17,12 +17,18 @@ use std::thread;
 use std::thread::JoinHandle;
 
 enum MixerCommand {
+    // Implement just the basic child control manipulation
+    // It complicates things significantly without any reason
+    //(for example, if I rewind the child only), and then rewind the whole mixer
+    // what will happen??
+    // TODO find a way to access child control directly
+    //
     // stop the nth channel
-    Stop(usize),
-    StopAllButLast, //internal command, see is it required
-    SeekChild(usize, Duration),
-    RewindChild(usize),
-    Pause(usize), // I need this even though it can be paused without a command to store the commands in case of rewind(so they need to be replayed)
+    // Stop(usize),
+    // StopAllButLast, //internal command, see is it required
+    // SeekChild(usize, Duration),
+    // RewindChild(usize),
+    // Pause(usize), // I need this even though it can be paused without a command to store the commands in case of rewind(so they need to be replayed)
     //TODO think about pausing, the issue is if its rewinded, and we pause, the question is what next
     //I maybe just unpause if its rewinded, and thats it.
     AddChild(Box<dyn Streamer>, u32, bool), // should we add to the list or not, if we schedule, we add to the list beforehand
@@ -402,26 +408,6 @@ impl MixerHandleTrait for MixerHandle {
     }
 }
 
-impl MixerHandle {
-    pub(crate) fn add_stop_others(
-        &self,
-        streamer: Box<dyn Streamer>,
-        weight: u32,
-        auto_seek: bool,
-    ) {
-        // TODO do we still need this??
-        // this is for now only for playlist. When the seek command in playlist discovers it should seek
-        // outside the bounds of current streamer (that are live in mixer)
-        // instead of stopping and re-creating the mixer again, it will just add a new streamer and stop the existing ones
-        self.add(streamer, weight, auto_seek)
-            .expect("TODO: panic message");
-        let shared = self.shared.lock().unwrap();
-        if let Some(tx) = &shared.command_tx {
-            tx.send(MixerCommand::StopAllButLast).unwrap_or(());
-        }
-    }
-}
-
 impl Streamer for Mixer {
     fn play(
         &mut self,
@@ -453,7 +439,7 @@ impl Streamer for Mixer {
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
 
-        let mut children = play_children(
+        let (children, mut children_control) = play_children(
             sync_sender.clone(),
             player_status.clone(),
             Duration::from_millis(0),
@@ -472,18 +458,25 @@ impl Streamer for Mixer {
         let normalize_gain = self.normalize_gain;
 
         let shared_clone = Arc::clone(&self.handle.shared);
+        start_mixer_thread(
+            children,
+            sync_receiver,
+            Arc::clone(&stopped),
+            Arc::clone(&paused),
+            new_child_rx,
+            normalize_gain,
+            sender,
+            Arc::clone(&play_position),
+        );
         thread::spawn(move || -> Result<(), StreamErr> {
             let control_rx = control_rx.ok_or(StreamErr::AlreadyPlaying)?;
-            let mut prev_index = 0usize;
 
             'mix: loop {
                 // Honor pause by parking the mixing thread. While parked we stop
                 // draining `sync_receiver`, so backpressure propagates to the
                 // children (their bounded inner channels fill and they block) —
                 // no unbounded buffering. Transport control stays responsive.
-                while let Ok(c) = new_child_rx.try_recv() {
-                    children.push(c);
-                }
+
                 while paused.load(Acquire) {
                     if let Ok(cmd) = control_rx.try_recv() {
                         if apply_to_children(cmd, &children_control, &stopped) {
@@ -494,76 +487,9 @@ impl Streamer for Mixer {
                 }
 
                 select! {
-                    recv(sync_receiver) -> _ => {
-                        if stopped.load(Acquire) {
-                            break;
-                        }
-
-                        let mut min_index = usize::MAX;
-                        if let Some (ix) = children.iter().filter(|c|!c.finished.load(Relaxed)).map(|c|c.index.load(Relaxed)).min(){
-                           min_index = ix as usize;
-                        }
-                        let v_size = min_index.saturating_sub(prev_index);
-                        if v_size > 0 {
-                        let mut processing_slices:Vec<Vec<f32>>=Vec::new();
-                        let mut total_weight = 0;
-                        let mut weights: Vec<u32> = Vec::new();
-                        for c in &mut children {
-                            if c.finished.load(Relaxed) {
-                                continue;
-                            }
-                            let n = c.consumer.occupied_len().min(v_size);
-                            let mut tmp = vec![0f32;n];
-                            c.consumer.pop_slice(&mut tmp[..n]);
-                            processing_slices.push(tmp);
-                            total_weight += c.weight.load(Relaxed);
-                            weights.push(c.weight.load(Relaxed));
-                        }
-
-                        // TODO this means we have to have some initial channels to play
-                        if min_index == usize::MAX {
-                            break; // all channels finished
-                        }
-
-
-
-                            prev_index = min_index;
-                            play_position.store(prev_index, Relaxed);
-
-                            let koef = if !normalize_gain {
-                                1.0
-                            } else if total_weight > 0 {
-                                1.0 / total_weight as f32
-                            } else {
-                                0.0
-                            };
-
-                            let mut output_data = vec![0.0f32; v_size];
-                            for j in 0..processing_slices.len(){
-                                let mut buf = processing_slices[j];
-                                let available = buf.len().min(v_size);
-                                if available == 0 {
-                                    continue;
-                                }
-                                let weight = weights[j] as f32;
-                                for (out, s) in output_data.iter_mut().zip(buf.drain(..available)) {
-                                    *out += s * weight * koef;
-                                }
-                            }
-                            sender.send(output_data).map_err(|_| StreamErr::SendError)?;
-                        }
-                    }
                     recv(cmd_rx) -> command => {
                         let Ok(cmd) = command else { continue; };
                         match cmd {
-                            MixerCommand::Stop(ch_no) => {
-                                if let Some(flag) = finished_flags.get(ch_no) {
-                                    flag.store(true, Relaxed);
-                                    shared_bufs[ch_no].take(); // reclaim buffer memory
-                                    //TODO maybe remove this to keep it simple
-                                    // only keep it if the memory use is not rising significantly
-                                }
-                            }
                             MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
                                 let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Relaxed),false);
                                  let mut shared = shared_clone.lock().unwrap();
@@ -611,16 +537,6 @@ impl Streamer for Mixer {
                                 st_el.push(streamer_el);
 
                             }
-                            MixerCommand::StopAllButLast =>{
-                                let len = finished_flags.len();
-                                for (i,f) in finished_flags.iter().enumerate(){
-                                    if i!=len-1{
-                                        f.store(true,Relaxed);
-                                    }
-                                }
-                            }
-                            MixerCommand::SeekChild(child_no, time) =>{} //this should add offset to child in addition to seek
-                            MixerCommand::RewindChild(child_no) => {} //also this should have its offset changed (so when the rewind of the whole mixer comes, this rewind is honored)
                         MixerCommand::Pause(_) => {}}
                     }
                     recv(control_rx) -> command => {
