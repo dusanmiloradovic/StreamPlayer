@@ -1,10 +1,10 @@
 use crate::stream_player::PlayerStatus;
 use crate::streamer::mixer::child_channel::{ChildChannel, play_child};
 use crate::streamer::mixer::{MixerCommand, MixerShared, MixerStreamerElement};
-use crate::streamer::{ControlCommand, ControlHandle, ControlHandleTrait, StreamErr};
+use crate::streamer::{ControlCommand, ControlHandle, ControlHandleTrait, StreamErr, add_callback};
 use crossbeam_channel::{Receiver, Sender, select};
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
@@ -78,12 +78,14 @@ pub fn start_command_thread(
     finished: Arc<AtomicBool>,
     control_command_rx: Receiver<ControlCommand>,
     mixer_command_rx: Receiver<MixerCommand>,
+    mixer_command_tx: Sender<MixerCommand>,
     children_control: &[ControlHandle],
     shared_clone: Arc<Mutex<MixerShared>>,
     sync_sender: Sender<usize>,
     new_child_tx: Sender<ChildChannel>,
-    min_ix: Arc<AtomicU64>, //when adding a new child channel, other channels already have a counter to compare
-    //we start from existing minimum count so the other threads don't wait
+    play_position: Arc<AtomicU64>, //when adding a new child channel, other channels already have a counter to compare
+                                   //we start from existing minimum count so the other threads don't wait
+                                   //set as play_position in mixer_thread
 ) -> JoinHandle<Result<(), StreamErr>> {
     thread::spawn(move || -> Result<(), StreamErr> {
         loop {
@@ -102,6 +104,7 @@ pub fn start_command_thread(
                         let Ok(cmd) = mixer_command else{continue;};
                         match cmd {
                             MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
+                                let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
                                     let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Relaxed),false);
                                      let mut shared = shared_clone.lock().unwrap();
                                      let mut st_el = shared.streamer_elements.lock().unwrap();
@@ -116,15 +119,36 @@ pub fn start_command_thread(
                                         &streamer_el,
                                         &Arc::new(AtomicU32::new(weight)),
                                         player_status.clone(),
-                                        min_ix.load(Relaxed),
+                                        play_position.load(Relaxed),
                                         st_el.len(),
                                     );
-                                     new_child_tx.send(c)?
+                                     new_child_tx.send(c).unwrap_err();
                                     if add_to_vector{
                                         st_el.push(streamer_el);
                                     }
                                 }
-                            MixerCommand::ScheduleAddChild(_,_,_) => {}
+                            MixerCommand::ScheduleAddChild(streamer,weight,when)=>{
+                                 let mut shared = shared_clone.lock().unwrap();
+                                 let mut st_el = shared.streamer_elements.lock().unwrap();
+                                let _c = mixer_command_tx.clone();
+                                let _s = streamer.get_copy().unwrap();
+                                let cb: Box<dyn Fn()+Send> = Box::new(move||{
+                                    if let Ok(str_respawned)=streamer.get_copy(){
+                                    let _= _c.send(MixerCommand::AddChild(str_respawned,weight,false));
+                                    }
+                                });
+                                let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
+                                let schedule_when :Duration =player_status.adjust_duration_to_player_time(relative_player_zero_time_samples.load(Relaxed),&when); // this converts media time to player time
+                                let _ = add_callback(schedule_when,cb, false);
+                                let streamer_el= MixerStreamerElement{
+                                    streamer:_s,
+                                    pos: when ,
+                                    rel_pos: Duration::new(0,0),
+                                    ix: st_el.len(),
+                                };
+                                st_el.push(streamer_el);
+
+                            }
                             MixerCommand::SetWeight(_,_) => {}
                         }
                     }
