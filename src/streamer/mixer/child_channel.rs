@@ -6,15 +6,15 @@ use crossbeam_channel::Sender;
 use ringbuf::traits::{Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-pub (crate) struct ChildChannel {
+pub(crate) struct ChildChannel {
     pub consumer: HeapCons<f32>, // = CachingCons<Arc<HeapRb<f32>>>
     pub weight: Arc<AtomicU32>,
-    pub index: Arc<AtomicU64>,
+    pub index: Arc<AtomicUsize>,
     pub finished: Arc<AtomicBool>,
 }
 
@@ -23,11 +23,11 @@ pub fn play_child(
     sref: &MixerStreamerElement,
     w: &Arc<AtomicU32>,
     player_status: PlayerStatus,
-    start_ix: u64,
+    start_ix: usize,
     slot: usize,
 ) -> (ChildChannel, ControlHandle) {
     let mut s = sref.streamer.get_copy().unwrap();
-    let index = Arc::new(AtomicU64::new(start_ix));
+    let index = Arc::new(AtomicUsize::new(start_ix));
     //if we add the new stream in the middle of mixer play, we start from minimum received
     // index, so it doesn't block the mixer
     let target_latency_secs = TARGET_LATENCY_SECS;
@@ -50,7 +50,7 @@ pub fn play_child(
             && !ff.load(Acquire)
         {
             producer.push_slice(&samples);
-            ix.fetch_add(samples.len() as u64, AcqRel);
+            ix.fetch_add(samples.len(), AcqRel);
             ss.send(slot).unwrap_or(());
         } // should I mark the stream as stopped?
     });

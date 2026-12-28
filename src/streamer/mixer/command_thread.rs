@@ -4,7 +4,7 @@ use crate::streamer::mixer::{MixerCommand, MixerShared, MixerStreamerElement};
 use crate::streamer::{ControlCommand, ControlHandle, ControlHandleTrait, StreamErr, add_callback};
 use crossbeam_channel::{Receiver, Sender, select};
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
@@ -79,11 +79,11 @@ pub fn start_command_thread(
     control_command_rx: Receiver<ControlCommand>,
     mixer_command_rx: Receiver<MixerCommand>,
     mixer_command_tx: Sender<MixerCommand>,
-    children_control: Arc<Mutex<Vec<ControlHandle>>>,
+    mut children_control:Vec<ControlHandle>,
     shared_clone: Arc<Mutex<MixerShared>>,
     sync_sender: Sender<usize>,
     new_child_tx: Sender<ChildChannel>,
-    play_position: Arc<AtomicU64>, //when adding a new child channel, other channels already have a counter to compare
+    play_position: Arc<AtomicUsize>, //when adding a new child channel, other channels already have a counter to compare
                                    //we start from existing minimum count so the other threads don't wait
                                    //set as play_position in mixer_thread
 ) -> JoinHandle<Result<(), StreamErr>> {
@@ -124,7 +124,7 @@ pub fn start_command_thread(
                                         st_el.len(),
                                     );
                                      new_child_tx.send(c).unwrap_err();
-                                     children_control.lock().unwrap().push(ch);
+                                     children_control.push(ch);
                                      shared.weights.lock().unwrap().push(w);
 
                                     if add_to_vector{
@@ -157,7 +157,7 @@ pub fn start_command_thread(
                     }
                     recv(control_command_rx) -> control_command =>{
                         if let Ok(cmd) = control_command {
-                                if apply_to_children(cmd, &children_control.lock().unwrap(), &stopped) {
+                                if apply_to_children(cmd, &children_control, &stopped) {
                                     // only stop command returns true
                                     return Ok(());
                                 }

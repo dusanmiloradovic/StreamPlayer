@@ -364,7 +364,7 @@ impl Streamer for Mixer {
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
 
-        let (children, mut children_control) = play_children(
+        let (children, children_control) = play_children(
             sync_sender.clone(),
             player_status.clone(),
             Duration::from_millis(0),
@@ -393,7 +393,9 @@ impl Streamer for Mixer {
             sender,
             Arc::clone(&play_position),
         );
-        let control_rx = control_rx.ok_or(StreamErr::AlreadyPlaying)?;
+        let Some(control_rx) = self.control_rx.take() else {
+            return std::thread::spawn(|| Err(StreamErr::AlreadyPlaying));
+        };
         let command_thread = start_command_thread(
             player_status,
             Arc::clone(&stopped),
