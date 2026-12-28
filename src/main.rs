@@ -1,6 +1,6 @@
 use audio_learn::streamer::mixer::Mixer;
 use audio_learn::streamer::single::{SingleStreamer, StreamerSource};
-use audio_learn::streamer::{add_callback, ControlHandleTrait, Streamer};
+use audio_learn::streamer::{ControlHandleTrait, Streamer, add_callback};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +26,8 @@ fn play_single_streamer() {
     let ch = control_handle.clone();
     ch.seek(45.0).unwrap();
 
-    let mut player = stream_player::new_stream_player(Box::new(s3), BitRateInfo::Streamer).unwrap();
+    let mut player =
+        stream_player::new_stream_player(Box::new(s3), BitRateInfo::DeviceDefault).unwrap();
     let status = player.status();
     let status2 = status.clone(); // cloneable handle: query play time without owning the player
     let ms = std::time::SystemTime::now()
@@ -45,6 +46,7 @@ fn play_single_streamer() {
             println!("Play time: from player {}", play_time / 1000f32);
             control_handle.seek(15.0).unwrap();
         }),
+        false,
     )
     .unwrap();
 
@@ -166,7 +168,7 @@ fn run_mixer() {
     .expect("TODO: panic message");
     let mut player =
         stream_player::new_stream_player(Box::new(mixer), BitRateInfo::Streamer).unwrap();
-    
+
     add_callback(
         Duration::from_secs(25),
         Box::new(move || {

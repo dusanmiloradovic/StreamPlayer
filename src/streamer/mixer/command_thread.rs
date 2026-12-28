@@ -79,7 +79,7 @@ pub fn start_command_thread(
     control_command_rx: Receiver<ControlCommand>,
     mixer_command_rx: Receiver<MixerCommand>,
     mixer_command_tx: Sender<MixerCommand>,
-    children_control: &[ControlHandle],
+    children_control: Arc<Mutex<Vec<ControlHandle>>>,
     shared_clone: Arc<Mutex<MixerShared>>,
     sync_sender: Sender<usize>,
     new_child_tx: Sender<ChildChannel>,
@@ -104,9 +104,10 @@ pub fn start_command_thread(
                         let Ok(cmd) = mixer_command else{continue;};
                         match cmd {
                             MixerCommand::AddChild(streamer, weight, add_to_vector) =>{
+                                let w = Arc::new(AtomicU32::new(weight));
                                 let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
                                     let when = player_status.get_relative_play_time(relative_player_zero_time_samples.load(Relaxed),false);
-                                     let mut shared = shared_clone.lock().unwrap();
+                                     let shared = shared_clone.lock().unwrap();
                                      let mut st_el = shared.streamer_elements.lock().unwrap();
                                      let streamer_el= MixerStreamerElement{
                                             streamer,
@@ -114,15 +115,18 @@ pub fn start_command_thread(
                                             rel_pos: Duration::new(0,0),
                                             ix: st_el.len(),
                                         };
-                                     let c = play_child(
+                                     let (c,ch) = play_child(
                                         sync_sender.clone(),
                                         &streamer_el,
-                                        &Arc::new(AtomicU32::new(weight)),
+                                        &w,
                                         player_status.clone(),
                                         play_position.load(Relaxed),
                                         st_el.len(),
                                     );
                                      new_child_tx.send(c).unwrap_err();
+                                     children_control.lock().unwrap().push(ch);
+                                     shared.weights.lock().unwrap().push(w);
+
                                     if add_to_vector{
                                         st_el.push(streamer_el);
                                     }
@@ -130,9 +134,9 @@ pub fn start_command_thread(
                             MixerCommand::ScheduleAddChild(streamer,weight,when)=>{
                                  let mut shared = shared_clone.lock().unwrap();
                                  let mut st_el = shared.streamer_elements.lock().unwrap();
-                                let _c = mixer_command_tx.clone();
-                                let _s = streamer.get_copy().unwrap();
-                                let cb: Box<dyn Fn()+Send> = Box::new(move||{
+                                 let _c = mixer_command_tx.clone();
+                                 let _s = streamer.get_copy().unwrap();
+                                 let cb: Box<dyn Fn()+Send> = Box::new(move||{
                                     if let Ok(str_respawned)=streamer.get_copy(){
                                     let _= _c.send(MixerCommand::AddChild(str_respawned,weight,false));
                                     }
@@ -149,12 +153,11 @@ pub fn start_command_thread(
                                 st_el.push(streamer_el);
 
                             }
-                            MixerCommand::SetWeight(_,_) => {}
                         }
                     }
                     recv(control_command_rx) -> control_command =>{
                         if let Ok(cmd) = control_command {
-                                if apply_to_children(cmd, &children_control, &stopped) {
+                                if apply_to_children(cmd, &children_control.lock().unwrap(), &stopped) {
                                     // only stop command returns true
                                     return Ok(());
                                 }
