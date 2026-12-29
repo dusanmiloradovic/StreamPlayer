@@ -1,6 +1,6 @@
 use crate::constants::TARGET_LATENCY_SECS;
 use crate::stream_player::PlayerStatus;
-use crate::streamer::ControlHandle;
+use crate::streamer::{ControlHandle, ControlHandleTrait};
 use crate::streamer::mixer::MixerStreamerElement;
 use crossbeam_channel::Sender;
 use ringbuf::traits::{Producer, Split};
@@ -83,6 +83,7 @@ pub fn play_children(
         .iter()
         .zip(streamer_elements_weights.iter())
     {
+        let duration = sref.streamer.control_handle().get_duration();
         // for now this is how it was before, we need to filter and seek
         let (child, control) = play_child(
             sync_sender.clone(),

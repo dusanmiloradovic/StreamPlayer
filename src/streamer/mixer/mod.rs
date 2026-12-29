@@ -356,7 +356,7 @@ impl Streamer for Mixer {
         // MixerHandle::add's guard never matches and it silently drops the streamer.
         let arc_shared = Arc::clone(&self.handle.shared);
         let mut shared = arc_shared.lock().unwrap();
-        let mut streamer_elements = {
+        let streamer_elements = {
             shared.command_tx = self.command_tx.clone();
             shared.sync_sender = self.sync_sender.clone();
             shared.player_status = Some(player_status.clone());
@@ -364,7 +364,7 @@ impl Streamer for Mixer {
         };
         shared.playing.store(true, Relaxed);
 
-        let (new_child_tx, new_child_rx) = crossbeam_channel::bounded::<ChildChannel>(8);
+        let (new_child_tx, new_child_rx) = bounded::<ChildChannel>(8);
 
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));

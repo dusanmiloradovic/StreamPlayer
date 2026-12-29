@@ -177,7 +177,6 @@ impl StreamPlayerImpl {
         });
 
         let counter = Arc::clone(&self.elapsed_samples);
-        // TODO  callbacks also based on absolute play time (counter instead of media_counter)
         let nse = Arc::clone(&self.next_sample_callback);
         let sample_callbacks = Arc::clone(&self.sample_callbacks);
         let stp1 = Arc::clone(&stopped);

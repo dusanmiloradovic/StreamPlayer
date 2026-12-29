@@ -4,7 +4,7 @@ use crate::streamer::mixer::{MixerCommand, MixerShared, MixerStreamerElement};
 use crate::streamer::{ControlCommand, ControlHandle, ControlHandleTrait, StreamErr, add_callback};
 use crossbeam_channel::{Receiver, Sender, select};
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
@@ -95,7 +95,7 @@ pub fn start_command_thread(
                 return Ok(());
             }
             while paused.load(Acquire) {
-                thread::sleep(std::time::Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(10));
                 //TODO use thread::park or Condvar here
                 //also don't forget to pause children control
             }
@@ -132,7 +132,7 @@ pub fn start_command_thread(
                                     }
                                 }
                             MixerCommand::ScheduleAddChild(streamer,weight,when)=>{
-                                 let mut shared = shared_clone.lock().unwrap();
+                                 let shared = shared_clone.lock().unwrap();
                                  let mut st_el = shared.streamer_elements.lock().unwrap();
                                  let _c = mixer_command_tx.clone();
                                  let _s = streamer.get_copy().unwrap();

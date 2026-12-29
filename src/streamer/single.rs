@@ -306,6 +306,9 @@ impl Streamer for SingleStreamer {
                             Ok(seeked) => {
                                 decoder.reset();
                                 resampling_buffer.clear();
+                                if let Some(r) = resampler.as_mut() {
+                                    r.reset();
+                                }
                                 resampled_len = 0;
                                 let tb = format
                                     .tracks()
@@ -331,6 +334,9 @@ impl Streamer for SingleStreamer {
                             Err(Error::SeekError(_)) => {
                                 decoder.reset();
                                 resampling_buffer.clear();
+                                if let Some(r) = resampler.as_mut() {
+                                    r.reset();
+                                }
                                 resampled_len = 0;
                                 seek_pending = true;
                                 /* position unknown → re-seek if needed */
