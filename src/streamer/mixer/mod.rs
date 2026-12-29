@@ -17,6 +17,11 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+// TODO important
+// command to add gain function to child
+// function to filter out the MixerStreamerElements when play is called (also on rewind), so only 
+// active are played now (with the seek adjustment for children), and the future ones are scheduled
+// seek and rewind , for that, or any new play, check do we have to reset all the channels, or we can deactivate them
 enum MixerCommand {
     // Implement just the basic child control manipulation
     // It complicates things significantly without any reason

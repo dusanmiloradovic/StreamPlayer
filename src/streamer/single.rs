@@ -23,7 +23,12 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::{Hint, ProbeResult};
 use symphonia::core::units::Time;
-
+// TODO important
+// we have chosen the sample rate and number of channels to be same as the streamer, or set manually there
+// if the number of channels is different than what we have there we need to insert samples (if the numnber
+// of channels is less), or average them out and send, if the number of channels is higher
+// Also the same as we have the gain function that operate on time, we need FFT functions that operate
+// on frequency domain
 const CHUNK_SIZE: usize = 1024;
 
 pub trait MediaSourceFactory: Send + Sync {

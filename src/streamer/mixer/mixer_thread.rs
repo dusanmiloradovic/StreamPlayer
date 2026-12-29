@@ -13,6 +13,11 @@ use std::thread::JoinHandle;
 // (since it gets the minimum processed index)
 // introduce the timer in the thread that will advance to the next minimum received
 // and for stalled channels we will assume the 0s are received
+// !!!another option instead of timer is to check is the capacity
+// of the buffer filled, and if it is, forcefully move the index
+// for that we need underrun count, so when the stream finally comes
+// it is ignored for underrun count samples
+// in both cases we need underrun count
 pub fn start_mixer_thread(
     mut children: Vec<ChildChannel>,
     sync_receiver: Receiver<usize>,
