@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 
 // TODO important
 // command to add gain function to child
-// function to filter out the MixerStreamerElements when play is called (also on rewind), so only 
+// function to filter out the MixerStreamerElements when play is called (also on rewind), so only
 // active are played now (with the seek adjustment for children), and the future ones are scheduled
 // seek and rewind , for that, or any new play, check do we have to reset all the channels, or we can deactivate them
 enum MixerCommand {
@@ -113,8 +113,8 @@ struct MixerStreamerElement {
     pos: Duration,
     rel_pos: Duration,
     ix: usize, // still not sure if this is needed. The point is that we want to reuse the arrays
-               // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
-               // and the same slot reused.
+    // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
+    // and the same slot reused.
 }
 
 impl MixerStreamerElement {
@@ -131,12 +131,12 @@ impl MixerStreamerElement {
 }
 
 fn get_duration_from_children<'a>(
-    streamers: impl Iterator<Item = &'a dyn Streamer>,
+    streamers: impl Iterator<Item=&'a dyn Streamer>,
 ) -> Option<f64> {
     let mut max: Option<f64> = None;
     for s in streamers {
         let Some(d) = s.control_handle().get_duration() else {
-            break;
+            return None; // if any of children doesn't have the duration, the duration of mixer is also undefined(and can't be seeked and rewinded)
         };
         max = Some(max.map_or(d, |m| m.max(d)));
     }
@@ -356,6 +356,7 @@ impl Streamer for Mixer {
         // MixerHandle::add's guard never matches and it silently drops the streamer.
         let arc_shared = Arc::clone(&self.handle.shared);
         let mut shared = arc_shared.lock().unwrap();
+
         let streamer_elements = {
             shared.command_tx = self.command_tx.clone();
             shared.sync_sender = self.sync_sender.clone();
@@ -369,20 +370,22 @@ impl Streamer for Mixer {
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
 
-        let (children, children_control) = play_children(
+        let (children, children_control) = match play_children(
             sync_sender.clone(),
             player_status.clone(),
             Duration::from_millis(0),
-            &streamer_elements.lock().unwrap(),
-            &arc_shared.lock().unwrap().weights.lock().unwrap(),
-        );
+            arc_shared.clone(),
+            cmd_tx_clone.clone(),
+        ) {
+            Ok(v) => v,
+            Err(e) => return std::thread::spawn(|| Err(e))
+        };
 
         // let streamer_elements_mut = Arc::new(streamer_elements);
 
         let finished = self.handle.control.finished_flag();
         let stopped = Arc::clone(&self.stopped);
         let paused = self.handle.control.paused_flag();
-        let control_rx = self.control_rx.take();
         let play_position = Arc::clone(&self.handle.play_position);
 
         let normalize_gain = self.normalize_gain;

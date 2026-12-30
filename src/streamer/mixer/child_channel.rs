@@ -1,13 +1,14 @@
 use crate::constants::TARGET_LATENCY_SECS;
 use crate::stream_player::PlayerStatus;
-use crate::streamer::{ControlHandle, ControlHandleTrait};
-use crate::streamer::mixer::MixerStreamerElement;
+use crate::streamer::mixer::{MixerCommand, MixerShared, MixerStreamerElement};
+use crate::streamer::{ControlHandle, ControlHandleTrait, StreamErr};
 use crossbeam_channel::Sender;
-use ringbuf::traits::{Producer, Split};
+use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
-use std::sync::atomic::Ordering::{AcqRel, Acquire};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::Duration;
 
@@ -73,12 +74,30 @@ pub fn play_children(
     // when doing rewind and seek, we get this time, and only play streams that start after that time and
     // don't end before it
     // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
-    streamer_elements: &[MixerStreamerElement],
-    streamer_elements_weights: &[Arc<AtomicU32>],
-) -> (Vec<ChildChannel>, Vec<ControlHandle>) {
+    shared_handle: Arc<Mutex<MixerShared>>,
+    command_tx: Sender<MixerCommand>
+) -> Result<(Vec<ChildChannel>, Vec<ControlHandle>), StreamErr> {
+    let mut shared = shared_handle.lock().unwrap();
+
+    let streamer_elements = {
+        shared.command_tx = Some(command_tx);
+        shared.sync_sender = Some(sync_sender.clone());
+        shared.player_status = Some(player_status.clone());
+        &shared.streamer_elements.lock().unwrap()
+    };
+    let streamer_elements_weights = shared.weights.lock().unwrap();
+
     // TODO this is unfiltered version, finish the filtering
     let mut ret = Vec::new();
     let mut controls = Vec::new();
+    let exist_empty_durs = streamer_elements
+        .iter()
+        .filter(|s| s.streamer.control_handle().get_duration().is_none())
+        .count()
+        != 0;
+    if exist_empty_durs && start_media_time !=Duration::from_millis(0){
+        return Err(StreamErr::SeekNotSupported);//having the start_media_time >0 means we seek the children in mixer, and that is not supported without duration
+    }
     for (sref, w) in streamer_elements
         .iter()
         .zip(streamer_elements_weights.iter())
@@ -96,5 +115,6 @@ pub fn play_children(
         ret.push(child);
         controls.push(control);
     }
-    (ret, controls)
+    shared.playing.store(true, Relaxed);
+    Ok((ret, controls))
 }
