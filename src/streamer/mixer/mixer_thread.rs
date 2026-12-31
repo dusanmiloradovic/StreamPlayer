@@ -52,6 +52,9 @@ pub fn start_mixer_thread(
                     min_index = ix as usize;
                 }
                 let v_size = min_index.saturating_sub(prev_index);
+                if v_size == 0 {
+                    continue;
+                }
                 if v_size > 0 {
                     let mut processing_slices: Vec<Vec<f32>> = Vec::new();
                     let mut total_weight = 0;

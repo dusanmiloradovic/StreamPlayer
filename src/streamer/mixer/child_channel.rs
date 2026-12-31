@@ -3,12 +3,11 @@ use crate::stream_player::PlayerStatus;
 use crate::streamer::mixer::{MixerCommand, MixerShared, MixerStreamerElement};
 use crate::streamer::{ControlHandle, ControlHandleTrait, StreamErr};
 use crossbeam_channel::Sender;
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapRb};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
-use std::sync::{mpsc, Arc, Mutex};
-use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -50,9 +49,21 @@ pub fn play_child(
         while let Ok(samples) = inner_receiver.recv()
             && !ff.load(Acquire)
         {
-            producer.push_slice(&samples);
-            ix.fetch_add(samples.len(), AcqRel);
-            ss.send(slot).unwrap_or(());
+            let mut offset = 0;
+            while offset < samples.len() && !ff.load(Acquire) {
+                let pushed = producer.push_slice(&samples[offset..]);
+                if pushed == 0 {
+                    if !producer.read_is_held()
+                    {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                offset += pushed;
+                ix.fetch_add(pushed, AcqRel);
+                ss.send(slot).unwrap_or(());
+            }
         } // should I mark the stream as stopped?
     });
     (
@@ -75,7 +86,7 @@ pub fn play_children(
     // don't end before it
     // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
     shared_handle: Arc<Mutex<MixerShared>>,
-    command_tx: Sender<MixerCommand>
+    command_tx: Sender<MixerCommand>,
 ) -> Result<(Vec<ChildChannel>, Vec<ControlHandle>), StreamErr> {
     let mut shared = shared_handle.lock().unwrap();
 
@@ -95,25 +106,46 @@ pub fn play_children(
         .filter(|s| s.streamer.control_handle().get_duration().is_none())
         .count()
         != 0;
-    if exist_empty_durs && start_media_time !=Duration::from_millis(0){
-        return Err(StreamErr::SeekNotSupported);//having the start_media_time >0 means we seek the children in mixer, and that is not supported without duration
+    if exist_empty_durs && start_media_time != Duration::ZERO {
+        return Err(StreamErr::SeekNotSupported); //having the start_media_time >0 means we seek the children in mixer, and that is not supported without duration
     }
-    for (sref, w) in streamer_elements
+    for (s, w) in streamer_elements
         .iter()
         .zip(streamer_elements_weights.iter())
     {
-        let duration = sref.streamer.control_handle().get_duration();
-        // for now this is how it was before, we need to filter and seek
-        let (child, control) = play_child(
-            sync_sender.clone(),
-            sref,
-            &Arc::clone(w),
-            player_status.clone(),
-            0,
-            ret.len(),
-        );
-        ret.push(child);
-        controls.push(control);
+        let duration = s.streamer.control_handle().get_duration().unwrap_or_else(|| Duration::MAX);
+        if s.pos != Duration::ZERO && duration == Duration::MAX {
+            return Err(StreamErr::SeekNotSupported); // no duration and seek position in streamer
+        }
+        let mut play = start_media_time == Duration::ZERO || duration == Duration::MAX;
+        let mut seek = Duration::ZERO;
+        if !play && start_media_time != Duration::ZERO {
+            if start_media_time >=s.pos  && start_media_time <= (s.pos + duration) {
+                play = true;
+                seek = s.pos - start_media_time;
+            }
+        }
+        if play {
+            // for now this is how it was before, we need to filter and seek
+            let (child, control) = play_child(
+                sync_sender.clone(),
+                s,
+                &Arc::clone(w),
+                player_status.clone(),
+                0,
+                ret.len(),
+            );
+            if seek!=Duration::ZERO{
+                // TODO seek child duration seek
+            }
+            ret.push(child);
+            controls.push(control);
+        }else if start_media_time > s.pos + duration{
+            continue; // passed the time of playing don't do anything
+        }else if start_media_time<s.pos{
+            //TODO schedule play
+        }
+
     }
     shared.playing.store(true, Relaxed);
     Ok((ret, controls))

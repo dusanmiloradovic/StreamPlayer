@@ -132,8 +132,8 @@ impl MixerStreamerElement {
 
 fn get_duration_from_children<'a>(
     streamers: impl Iterator<Item=&'a dyn Streamer>,
-) -> Option<f64> {
-    let mut max: Option<f64> = None;
+) -> Option<Duration> {
+    let mut max: Option<Duration> = None;
     for s in streamers {
         let Some(d) = s.control_handle().get_duration() else {
             return None; // if any of children doesn't have the duration, the duration of mixer is also undefined(and can't be seeked and rewinded)
@@ -239,7 +239,7 @@ impl ControlHandleTrait for MixerHandle {
         self.control.stop()
     }
 
-    fn seek(&self, time: f64) -> Result<(), StreamErr> {
+    fn seek(&self, time: Duration) -> Result<(), StreamErr> {
         self.control.seek(time)
     }
 
@@ -258,7 +258,7 @@ impl ControlHandleTrait for MixerHandle {
         self.control.remove_gain_function()
     }
 
-    fn get_duration(&self) -> Option<f64> {
+    fn get_duration(&self) -> Option<Duration> {
         self.control.get_duration()
     }
 }

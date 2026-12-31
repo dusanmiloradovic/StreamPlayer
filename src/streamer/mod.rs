@@ -186,28 +186,33 @@ impl StreamerCallbackShared {
 
         thread::spawn(move || {
             // captures only `cr`; references SHARED directly
-            while let cbr = cr.recv() {
-                match cbr {
-                    Ok(Callback::CbOnSample(cb_time)) => {
-                        let cb = CALLBACK_SHARED.callbacks.lock().unwrap().remove(&cb_time);
-                        let mut rel = CALLBACK_SHARED.re_entrant_map.lock().unwrap();
-                        let re_entrant = rel.get(&cb_time);
-                        if let Some(cb) = cb {
-                            cb();
-                            if let Some(re_entrant) = re_entrant {
-                                if *re_entrant {
-                                    CALLBACK_SHARED
-                                        .callbacks
-                                        .lock()
-                                        .unwrap()
-                                        .insert(cb_time, cb);
-                                } else {
-                                    rel.remove_entry(&cb_time);
+            loop {
+                let cbr = cr.recv();
+                {
+                    match cbr {
+                        Ok(Callback::CbOnSample(cb_time)) => {
+                            let cb = CALLBACK_SHARED.callbacks.lock().unwrap().remove(&cb_time);
+                            let mut rel = CALLBACK_SHARED.re_entrant_map.lock().unwrap();
+                            let re_entrant = rel.get(&cb_time);
+                            if let Some(cb) = cb {
+                                cb();
+                                if let Some(re_entrant) = re_entrant {
+                                    if *re_entrant {
+                                        CALLBACK_SHARED
+                                            .callbacks
+                                            .lock()
+                                            .unwrap()
+                                            .insert(cb_time, cb);
+                                    } else {
+                                        rel.remove_entry(&cb_time);
+                                    }
                                 }
                             }
                         }
+                        Err(_) => {
+                            break;
+                        } //TODO analyze when this can happen and how to handle error
                     }
-                    Err(_) => {} //TODO analyze when this can happen and how to handle error
                 }
             }
         });
@@ -260,7 +265,7 @@ pub fn remove_all_callbacks() {
 
 pub enum ControlCommand {
     Stop,
-    Seek(f64),
+    Seek(Duration),
     Rewind,
     AddGainFunction(Arc<dyn Fn(usize) -> f32 + Send + Sync>),
     RemoveGainFunction,
@@ -271,7 +276,7 @@ pub struct StreamerInputInfo {
     track_id: u32,
     pub(crate) channels: u16,
     pub(crate) sample_rate: u32,
-    duration: Option<f64>, // seconds, fractional part preserved
+    duration: Option<Duration>, // seconds, fractional part preserved
     codec_params: CodecParameters,
 }
 
@@ -286,19 +291,19 @@ pub trait ControlHandleTrait {
     /// The shared pause flag, honored by the owning streamer's play loop.
     fn paused_flag(&self) -> Arc<AtomicBool>;
     fn finished_flag(&self) -> Arc<AtomicBool>;
-    fn stopped_flag(&self)-> Arc<AtomicBool>;
+    fn stopped_flag(&self) -> Arc<AtomicBool>;
     fn pause(&self) -> Result<(), StreamErr>;
     fn resume(&self) -> Result<(), StreamErr>;
     fn is_paused(&self) -> bool;
     fn stop(&self) -> Result<(), StreamErr>;
-    fn seek(&self, time: f64) -> Result<(), StreamErr>;
+    fn seek(&self, time: Duration) -> Result<(), StreamErr>;
     fn rewind(&self) -> Result<(), StreamErr>;
     fn add_gain_function(
         &self,
         function: Arc<dyn Fn(usize) -> f32 + Send + Sync>,
     ) -> Result<(), StreamErr>;
     fn remove_gain_function(&self) -> Result<(), StreamErr>;
-    fn get_duration(&self) -> Option<f64>;
+    fn get_duration(&self) -> Option<Duration>;
 }
 
 #[derive(Clone)]
@@ -307,7 +312,7 @@ pub struct ControlHandle {
     finished: Arc<AtomicBool>, // blocking command sending if the holding streamer is finished
     stopped: Arc<AtomicBool>, // sending stop command may not clear all the resources in edge cases, this will stop child synchronously
     command_tx: Sender<ControlCommand>,
-    duration: Arc<Mutex<Option<f64>>>, //can be changed dynamically (like in mixer and playlist)
+    duration: Arc<Mutex<Option<Duration>>>, //can be changed dynamically (like in mixer and playlist)
     stream_started: Arc<AtomicBool>,
 }
 
@@ -315,7 +320,7 @@ impl ControlHandle {
     /// Creates a handle together with the receiver that the owning streamer's
     /// `play()` loop must drain.
     pub fn new(
-        initial_duration: Option<f64>,
+        initial_duration: Option<Duration>,
         stream_started: Arc<AtomicBool>, //when the stream is not yet started, most of the commands will result in error (pause, stop, seek, etc)
     ) -> (ControlHandle, crossbeam_channel::Receiver<ControlCommand>) {
         let (command_tx, command_rx) = bounded(4);
@@ -380,14 +385,14 @@ impl ControlHandleTrait for ControlHandle {
     }
 
     fn stop(&self) -> Result<(), StreamErr> {
-        self.stopped.store(true,Relaxed);
+        self.stopped.store(true, Relaxed);
         if !self.stream_started.load(Relaxed) {
             return Err(StreamErr::NotPlaying);
         }
         self.send(ControlCommand::Stop)
     }
 
-    fn seek(&self, time: f64) -> Result<(), StreamErr> {
+    fn seek(&self, time: Duration) -> Result<(), StreamErr> {
         if !self.stream_started.load(Relaxed) {
             return Err(StreamErr::NotPlaying);
         }
@@ -419,7 +424,7 @@ impl ControlHandleTrait for ControlHandle {
         self.send(ControlCommand::RemoveGainFunction)
     }
 
-    fn get_duration(&self) -> Option<f64> {
+    fn get_duration(&self) -> Option<Duration> {
         *self.duration.lock().unwrap()
     }
 }

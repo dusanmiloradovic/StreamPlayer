@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error;
@@ -166,7 +167,7 @@ fn get_input_info_from_probe(probed: &ProbeResult) -> Result<StreamerInputInfo, 
     let mut duration = None;
     if let (Some(tb), Some(n_frames)) = (codec_params.time_base, codec_params.n_frames) {
         let t = tb.calc_time(n_frames);
-        duration = Some(t.seconds as f64 + t.frac);
+        duration = Some(Duration::from_secs_f64(t.seconds as f64 + t.frac));
     }
     Ok(StreamerInputInfo {
         track_id,
@@ -179,7 +180,7 @@ fn get_input_info_from_probe(probed: &ProbeResult) -> Result<StreamerInputInfo, 
 
 impl SingleStreamer {
     pub fn new(streamer_source: StreamerSource, mime_type: String) -> Result<Self, StreamErr> {
-        let mut duration: Option<f64> = None;
+        let mut duration: Option<Duration> = None;
         let mut streamer_input_info = None;
         let _probed = get_probe(&streamer_source, &mime_type); //TODO does this introduce any delay? if so, maybe there should be a probe method option, to get the duration
         if let Ok((probe_result, _)) = _probed {
@@ -297,7 +298,7 @@ impl Streamer for SingleStreamer {
                         // SeekError(OutOfRange). 50ms covers a frame plus encoder delay for every
                         // codec we enable.
                         const END_EPSILON: f64 = 0.05;
-                        let target = time.clamp(0.0, (duration_ts - END_EPSILON).max(0.0));
+                        let target = time.as_secs_f64().clamp(0.0, (duration_ts.as_secs_f64() - END_EPSILON).max(0.0));
                         let to = SeekTo::Time {
                             time: Time::from(target),
                             track_id: Some(track_id),
