@@ -8,8 +8,8 @@ use std::fs::File;
 use std::io::ErrorKind::UnexpectedEof;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::thread::JoinHandle;
@@ -292,17 +292,15 @@ impl Streamer for SingleStreamer {
                             return Err(StreamErr::SeekError);
                         }
                         let duration_ts = duration.unwrap();
-                        // Back off a hair from the exact end: mp4's stts lookup uses a strict `>`
-                        // and mp3 has no upper bound at all, so seeking to exactly `duration` runs
-                        // off the end and surfaces as IoError(UnexpectedEof) rather than
-                        // SeekError(OutOfRange). 50ms covers a frame plus encoder delay for every
-                        // codec we enable.
+                        //so we get OutOfRange error if the end is sought
                         const END_EPSILON: f64 = 0.05;
                         let target = time.as_secs_f64().clamp(0.0, (duration_ts.as_secs_f64() - END_EPSILON).max(0.0));
                         let to = SeekTo::Time {
                             time: Time::from(target),
                             track_id: Some(track_id),
                         };
+                        //TODO make Coarse optional
+                        //when we have a mixer, we need exact match fot every  streamer
                         match format.seek(SeekMode::Coarse, to) {
                             Ok(seeked) => {
                                 decoder.reset();
@@ -323,9 +321,9 @@ impl Streamer for SingleStreamer {
 
                                     last_seek_position.store(
                                         seeked.actual_ts,
-                                        std::sync::atomic::Ordering::Relaxed,
+                                        Relaxed,
                                     );
-                                    // last_seek_position.store(secs, std::sync::atomic::Ordering::Relaxed);
+                                    // last_seek_position.store(secs, Relaxed);
                                 } else {
                                     return Err(StreamErr::SeekError);
                                 }
@@ -343,7 +341,7 @@ impl Streamer for SingleStreamer {
                                 /* position unknown → re-seek if needed */
                             }
                             Err(Error::IoError(e)) if e.kind() == UnexpectedEof => {
-                                finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                                finished.store(true, Relaxed);
                                 return Ok(());
                             }
                             Err(Error::ResetRequired) => {
@@ -352,18 +350,18 @@ impl Streamer for SingleStreamer {
                             }
                             Err(Error::IoError(_)) => {
                                 /* real source failure → source is dead, bail/retry */
-                                finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                                finished.store(true, Relaxed);
                                 return Err(StreamErr::SeekError);
                             }
                             Err(_) => {
                                 /* Unsupported/Limit — handle */
-                                finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                                finished.store(true, Relaxed);
                                 return Err(StreamErr::SeekError);
                             }
                         }
                     }
                     Ok(ControlCommand::Stop) => {
-                        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                        finished.store(true, Relaxed);
                         return Ok(());
                     }
                     Ok(ControlCommand::Rewind) => {
@@ -393,22 +391,22 @@ impl Streamer for SingleStreamer {
                                 let time = tb.calc_time(ts); // Time { seconds, frac }
                                 let secs = time.seconds as f64 + time.frac;
                                 last_seek_position
-                                    .store(time.seconds, std::sync::atomic::Ordering::Relaxed);
+                                    .store(time.seconds, Relaxed);
                             }
                         }
                         packet
                     }
                     Err(Error::ResetRequired) => {
-                        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                        finished.store(true, Relaxed);
                         return Err(StreamErr::UnknownError);
                     }
                     Err(Error::IoError(err)) if err.kind() == UnexpectedEof => {
-                        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                        finished.store(true, Relaxed);
                         return Ok(());
                     }
                     Err(err) => {
                         eprintln!("packet read error: {err:#?}");
-                        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+                        finished.store(true, Relaxed);
                         return Err(StreamErr::UnknownError);
                     }
                 };

@@ -53,8 +53,7 @@ pub fn play_child(
             while offset < samples.len() && !ff.load(Acquire) {
                 let pushed = producer.push_slice(&samples[offset..]);
                 if pushed == 0 {
-                    if !producer.read_is_held()
-                    {
+                    if !producer.read_is_held() {
                         return;
                     }
                     thread::sleep(Duration::from_millis(5));
@@ -87,7 +86,7 @@ pub fn play_children(
     // all after that we schedule to run fully, the ones we play now we have to seek forward for diff
     shared_handle: Arc<Mutex<MixerShared>>,
     command_tx: Sender<MixerCommand>,
-) -> Result<(Vec<ChildChannel>, Vec<ControlHandle>), StreamErr> {
+) -> Result<(Vec<ChildChannel>, Vec<ControlHandle>, Vec<MixerCommand>), StreamErr> {
     let mut shared = shared_handle.lock().unwrap();
 
     let streamer_elements = {
@@ -101,6 +100,7 @@ pub fn play_children(
     // TODO this is unfiltered version, finish the filtering
     let mut ret = Vec::new();
     let mut controls = Vec::new();
+    let mut future_commands = Vec::new();
     let exist_empty_durs = streamer_elements
         .iter()
         .filter(|s| s.streamer.control_handle().get_duration().is_none())
@@ -113,14 +113,18 @@ pub fn play_children(
         .iter()
         .zip(streamer_elements_weights.iter())
     {
-        let duration = s.streamer.control_handle().get_duration().unwrap_or_else(|| Duration::MAX);
+        let duration = s
+            .streamer
+            .control_handle()
+            .get_duration()
+            .unwrap_or_else(|| Duration::MAX);
         if s.pos != Duration::ZERO && duration == Duration::MAX {
             return Err(StreamErr::SeekNotSupported); // no duration and seek position in streamer
         }
         let mut play = start_media_time == Duration::ZERO || duration == Duration::MAX;
         let mut seek = Duration::ZERO;
         if !play && start_media_time != Duration::ZERO {
-            if start_media_time >=s.pos  && start_media_time <= (s.pos + duration) {
+            if start_media_time >= s.pos && start_media_time <= (s.pos + duration) {
                 play = true;
                 seek = s.pos - start_media_time;
             }
@@ -135,18 +139,19 @@ pub fn play_children(
                 0,
                 ret.len(),
             );
-            if seek!=Duration::ZERO{
-                // TODO seek child duration seek
+            if seek != Duration::ZERO {
+                control.seek(seek)?;
             }
             ret.push(child);
             controls.push(control);
-        }else if start_media_time > s.pos + duration{
+        } else if start_media_time > s.pos + duration {
             continue; // passed the time of playing don't do anything
-        }else if start_media_time<s.pos{
-            //TODO schedule play
+        } else if start_media_time < s.pos {
+            let streamer = s.streamer.get_copy()?;
+            let c = MixerCommand::ScheduleAddChild(streamer, w.load(Relaxed), s.pos);
+            future_commands.push(c);
         }
-
     }
     shared.playing.store(true, Relaxed);
-    Ok((ret, controls))
+    Ok((ret, controls, future_commands))
 }

@@ -113,8 +113,8 @@ struct MixerStreamerElement {
     pos: Duration,
     rel_pos: Duration,
     ix: usize, // still not sure if this is needed. The point is that we want to reuse the arrays
-    // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
-    // and the same slot reused.
+               // like the shared_bufs, once it is the Streamer is finished, and we rewind it should be played again
+               // and the same slot reused.
 }
 
 impl MixerStreamerElement {
@@ -131,7 +131,7 @@ impl MixerStreamerElement {
 }
 
 fn get_duration_from_children<'a>(
-    streamers: impl Iterator<Item=&'a dyn Streamer>,
+    streamers: impl Iterator<Item = &'a dyn Streamer>,
 ) -> Option<Duration> {
     let mut max: Option<Duration> = None;
     for s in streamers {
@@ -348,6 +348,7 @@ impl Streamer for Mixer {
         let (sync_sender, sync_receiver) = bounded::<usize>(8);
         let (cmd_tx, cmd_rx) = bounded::<MixerCommand>(4);
         let cmd_tx_clone = cmd_tx.clone();
+        let temp_cmd_tx = cmd_tx.clone();
         self.command_tx = Some(cmd_tx);
         self.sync_sender = Some(sync_sender.clone());
 
@@ -370,7 +371,7 @@ impl Streamer for Mixer {
         let relative_player_zero_time_samples = player_status.elapsed_samples.clone();
         let media_offset_sample: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
 
-        let (children, children_control) = match play_children(
+        let (children, children_control, future_commands) = match play_children(
             sync_sender.clone(),
             player_status.clone(),
             Duration::from_millis(0),
@@ -378,7 +379,7 @@ impl Streamer for Mixer {
             cmd_tx_clone.clone(),
         ) {
             Ok(v) => v,
-            Err(e) => return std::thread::spawn(|| Err(e))
+            Err(e) => return std::thread::spawn(|| Err(e)),
         };
 
         // let streamer_elements_mut = Arc::new(streamer_elements);
@@ -418,6 +419,11 @@ impl Streamer for Mixer {
             new_child_tx,
             play_position,
         );
+        for c in future_commands {
+            if let Err(e) = temp_cmd_tx.send(c){
+                break;
+            }
+        }
         command_thread
     }
 
