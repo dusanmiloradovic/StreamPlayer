@@ -14,6 +14,8 @@ pub mod mixer;
 pub mod playlist;
 pub mod single;
 pub mod utils;
+mod media_time;
+
 pub(crate) const NO_SEEK: u64 = u64::MAX;
 
 #[derive(Debug)]
